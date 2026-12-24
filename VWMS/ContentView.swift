@@ -87,15 +87,24 @@ final class WebViewModel: NSObject, ObservableObject {
     @Published var autoFillEnabled: Bool {
         didSet { UserDefaults.standard.set(autoFillEnabled, forKey: "vwms.autofill.enabled") }
     }
+    @Published var autoLoginEnabled: Bool {
+        didSet { UserDefaults.standard.set(autoLoginEnabled, forKey: "vwms.autologin.enabled") }
+    }
     @Published var pendingSaveCredential: SavedCredential?
     private var declinedFingerprints: Set<String> = []
+    /// 自动登录防循环：上次自动点击登录的时间与在途标记。
+    private var lastAutoLoginAttemptAt: Date?
+    private var autoLoginAttemptInFlight = false
+    private var lastCaptchaToastAt: Date?
 
     let webView: WKWebView
     private var toastTask: Task<Void, Never>?
 
     override init() {
-        UserDefaults.standard.register(defaults: ["vwms.autofill.enabled": true])
+        UserDefaults.standard.register(defaults: ["vwms.autofill.enabled": true,
+                                                  "vwms.autologin.enabled": true])
         autoFillEnabled = UserDefaults.standard.bool(forKey: "vwms.autofill.enabled")
+        autoLoginEnabled = UserDefaults.standard.bool(forKey: "vwms.autologin.enabled")
         savedUsername = CredentialStore.load()?.username
         let config = WKWebViewConfiguration()
         // 默认数据存储：Cookie 持久化，登录一次后保持登录。
@@ -542,14 +551,25 @@ final class WebViewModel: NSObject, ObservableObject {
     func clearSavedCredential() {
         CredentialStore.delete()
         savedUsername = nil
+        lastAutoLoginAttemptAt = nil
         showToast("已清除保存的账号密码")
     }
 
-    /// 自动填入账号密码，只填值不点登录，登录由用户自己点。
+    /// 自动填入账号密码；自动登录开时填入后自动点登录按钮。
+    /// 护栏：有未填验证码只填不点并提示；自动点击 30 秒内只一次，
+    /// 失败停留登录页不循环重试；框里是手动输入的其它账号时不覆盖不点。
     func autoFillCredential() {
         guard autoFillEnabled, let credential = CredentialStore.load() else { return }
-        guard let data = try? JSONSerialization.data(withJSONObject: [credential.username, credential.password]),
-              let json = String(data: data, encoding: .utf8) else { return }
+        let now = Date()
+        let mayAutoLogin = autoLoginEnabled && !autoLoginAttemptInFlight
+            && (lastAutoLoginAttemptAt.map { now.timeIntervalSince($0) >= 30 } ?? true)
+        if mayAutoLogin { autoLoginAttemptInFlight = true }
+        guard let data = try? JSONSerialization.data(
+                withJSONObject: [credential.username, credential.password, mayAutoLogin]),
+              let json = String(data: data, encoding: .utf8) else {
+            autoLoginAttemptInFlight = false
+            return
+        }
         let js = """
         (function(){
           var vals = \(json);
@@ -564,7 +584,7 @@ final class WebViewModel: NSObject, ObservableObject {
             return out;
           }
           function visible(el){
-            if (!el || el.disabled || el.readOnly) return false;
+            if (!el || el.disabled) return false;
             var r = el.getBoundingClientRect();
             if (r.width <= 0 || r.height <= 0) return false;
             var s = el.ownerDocument.defaultView.getComputedStyle(el);
@@ -576,29 +596,98 @@ final class WebViewModel: NSObject, ObservableObject {
             el.dispatchEvent(new Event('input', {bubbles:true}));
             el.dispatchEvent(new Event('change', {bubbles:true}));
           }
+          function captchaField(inputs, user, pw){
+            for (var i = 0; i < inputs.length; i++) {
+              var el = inputs[i];
+              if (el === user || el === pw || !visible(el) || el.readOnly) continue;
+              var t = (el.type || 'text').toLowerCase();
+              if (['text','tel','number',''].indexOf(t) < 0) continue;
+              var hint = ((el.placeholder || '') + ' ' + (el.getAttribute('aria-label') || '')
+                + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.title || '')).toLowerCase();
+              try {
+                if (el.labels && el.labels.length) hint += ' ' + (el.labels[0].textContent || '');
+              } catch(e) {}
+              if (hint.indexOf('验证码') >= 0 || hint.indexOf('校验码') >= 0
+                  || hint.indexOf('captcha') >= 0) return el;
+            }
+            return null;
+          }
+          function loginButton(doc){
+            var els = doc.querySelectorAll('button, input[type=submit], input[type=button], a, [role=button]');
+            var contains = null;
+            for (var i = 0; i < els.length; i++) {
+              var el = els[i];
+              if (!visible(el)) continue;
+              if ((el.getAttribute('aria-disabled') || '') === 'true') continue;
+              if (((el.className || '') + '').indexOf('disabled') >= 0) continue;
+              var text = ((el.innerText || el.value || el.getAttribute('aria-label') || '') + '')
+                .split(' ').join('').split('\\t').join('').split('\\n').join('').toLowerCase();
+              if (['登录','登陆','立即登录','signin','login'].indexOf(text) >= 0) return el;
+              if (!contains && (text.indexOf('登录') >= 0 || text.indexOf('登陆') >= 0
+                  || text.indexOf('signin') >= 0)) contains = el;
+            }
+            return contains;
+          }
           var all = docs(document, []);
           for (var d = 0; d < all.length; d++) {
             var inputs = all[d].querySelectorAll('input');
             var pw = null, pwIndex = -1;
             for (var i = 0; i < inputs.length; i++) {
-              if ((inputs[i].type || '').toLowerCase() === 'password' && visible(inputs[i])) { pw = inputs[i]; pwIndex = i; break; }
+              if ((inputs[i].type || '').toLowerCase() === 'password' && visible(inputs[i]) && !inputs[i].readOnly) { pw = inputs[i]; pwIndex = i; break; }
             }
             if (!pw) continue;
             var user = null;
             for (var j = 0; j < pwIndex; j++) {
               var t = (inputs[j].type || 'text').toLowerCase();
-              if (['text','email','tel','number',''].indexOf(t) >= 0 && visible(inputs[j])) user = inputs[j];
+              if (['text','email','tel','number',''].indexOf(t) >= 0 && visible(inputs[j]) && !inputs[j].readOnly) user = inputs[j];
             }
             if (!user) continue;
-            if (pw.value) return 'already';
-            setVal(user, vals[0]);
-            setVal(pw, vals[1]);
-            return 'filled';
+            // 框里已有手动输入的其它账号密码：不覆盖、不自动点。
+            if (pw.value && (pw.value !== vals[1]
+                || (user.value && user.value.trim() !== vals[0]))) return 'manual';
+            if (!user.value) setVal(user, vals[0]);
+            if (!pw.value) setVal(pw, vals[1]);
+            if (!vals[2]) return 'filled';
+            var captcha = captchaField(inputs, user, pw);
+            if (captcha && !captcha.value) return 'captcha';
+            var nowMs = Date.now();
+            if (window.__vwmsAutoLoginAt && nowMs - window.__vwmsAutoLoginAt < 30000) return 'throttled';
+            var btn = loginButton(all[d]);
+            if (btn) {
+              window.__vwmsAutoLoginAt = nowMs;
+              setTimeout(function(){ try { btn.click(); } catch(e) {} }, 350);
+              return 'clicked';
+            }
+            if (pw.form) {
+              window.__vwmsAutoLoginAt = nowMs;
+              setTimeout(function(){
+                try {
+                  if (pw.form.requestSubmit) { pw.form.requestSubmit(); } else { pw.form.submit(); }
+                } catch(e) {}
+              }, 350);
+              return 'submitted';
+            }
+            return 'nobutton';
           }
           return 'nofield';
         })()
         """
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        webView.evaluateJavaScript(js) { [weak self] result, _ in
+            guard let self else { return }
+            if mayAutoLogin { self.autoLoginAttemptInFlight = false }
+            switch result as? String {
+            case "clicked", "submitted":
+                self.lastAutoLoginAttemptAt = Date()
+            case "captcha":
+                let now = Date()
+                if self.lastCaptchaToastAt.map({ now.timeIntervalSince($0) >= 30 }) ?? true {
+                    self.lastCaptchaToastAt = now
+                    self.showToast("请输入验证码后点登录")
+                }
+            default:
+                break
+            }
+        }
     }
 
     private func syncState() {
@@ -1082,7 +1171,7 @@ struct ContentView: View {
             Button("不保存", role: .cancel) { model.declineSaveCredential() }
             Button("保存") { model.confirmSaveCredential() }
         } message: {
-            Text("账号 \(model.pendingSaveCredential?.username ?? "") 的密码将加密保存在本机钥匙串，下次打开登录页自动填入，不会上传。")
+            Text("账号 \(model.pendingSaveCredential?.username ?? "") 的密码将加密保存在本机钥匙串，下次打开软件自动填入并登录，不会上传。")
         }
         .alert("打开外部链接？",
                isPresented: Binding(
@@ -1163,8 +1252,10 @@ struct ContentView: View {
                 }
                 Section {
                     Toggle("自动填充账号密码", isOn: $model.autoFillEnabled)
+                    Toggle("自动登录", isOn: $model.autoLoginEnabled)
+                        .disabled(!model.autoFillEnabled)
                 } footer: {
-                    Text("打开登录页自动填入，不自动点登录，登录按钮由你自己点。")
+                    Text("打开软件到登录页自动填入并点登录；有验证码时只填账号密码，输完验证码自己点登录。")
                 }
                 if model.savedUsername != nil {
                     Section {
