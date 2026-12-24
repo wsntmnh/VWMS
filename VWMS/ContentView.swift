@@ -268,16 +268,19 @@ final class WebViewModel: NSObject, ObservableObject {
     /// 以及成功信息里是否含本次扫码后 6 位。
     private func fetchOfflineScanSnapshot(
         value: String,
+        targetTitle: String = "下线扫描",
         completion: @escaping ([String: String]?) -> Void
     ) {
-        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+        guard let data = try? JSONSerialization.data(withJSONObject: [value, targetTitle]),
               let json = String(data: data, encoding: .utf8) else {
             completion(nil)
             return
         }
         let js = """
         (function(){
-          var value = (\(json)[0] || '').toUpperCase();
+          var args = \(json);
+          var value = (args[0] || '').toUpperCase();
+          var targetTitle = args[1] || '';
           function norm(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
           function visible(el){
             if (!el || !el.getBoundingClientRect) return false;
@@ -303,8 +306,8 @@ final class WebViewModel: NSObject, ObservableObject {
             try { els = document.querySelectorAll(sels[s]); } catch(e) {}
             for (var j = 0; j < els.length; j++) {
               if (visible(els[j]) &&
-                  norm(els[j].innerText || els[j].textContent || '') === '下线扫描') {
-                title = '下线扫描';
+                  norm(els[j].innerText || els[j].textContent || '') === targetTitle) {
+                title = targetTitle;
                 break;
               }
             }
@@ -315,12 +318,12 @@ final class WebViewModel: NSObject, ObservableObject {
               'div, span, p, h1, h2, h3, header, nav, section, a');
             for (var k = 0; k < all.length; k++) {
               var el = all[k];
-              if (norm(el.innerText || el.textContent || '') !== '下线扫描') continue;
+              if (norm(el.innerText || el.textContent || '') !== targetTitle) continue;
               if (!visible(el)) continue;
               var r = el.getBoundingClientRect();
               if (r.top < 0 || r.top > topLimit) continue;
               var size = parseFloat(getComputedStyle(el).fontSize) || 0;
-              if (size >= (hasVin ? 14 : 18)) { title = '下线扫描'; break; }
+              if (size >= (hasVin ? 14 : 18)) { title = targetTitle; break; }
             }
           }
           var lines = ((document.body && document.body.innerText) || '')
@@ -354,9 +357,10 @@ final class WebViewModel: NSObject, ObservableObject {
         }
     }
 
-    private func offlineScanSnapshot(value: String) async -> [String: String]? {
+    private func offlineScanSnapshot(value: String,
+                                     targetTitle: String = "下线扫描") async -> [String: String]? {
         await withCheckedContinuation { continuation in
-            fetchOfflineScanSnapshot(value: value) { snapshot in
+            fetchOfflineScanSnapshot(value: value, targetTitle: targetTitle) { snapshot in
                 continuation.resume(returning: snapshot)
             }
         }
@@ -402,14 +406,52 @@ final class WebViewModel: NSObject, ObservableObject {
                       self.offlineScanToTransferEnabled,
                       !self.isQuickNavigating else { return }
                 self.offlineTransferWatchTask = nil
-                self.quickNavigate(parent: "下线管理", child: "下线驳运")
+                self.quickNavigate(parent: "下线管理", child: "下线驳运") { [weak self] _ in
+                    // 不只看快捷回调：路由跳转若整页刷新，回调可能失败，
+                    // 填入前还会再确认当前确实是下线驳运页。
+                    self?.fillOfflineTransferAfterNavigation(value: value,
+                                                             scanToken: scanToken)
+                }
                 return
             }
         }
     }
 
+    /// 自动进下线驳运后，把刚才扫的后 6 位填入驳运页 VIN 输入框，
+    /// 触发 input/change/Enter/blur 并自动点「确认」一次（复用扫码
+    /// 填入逻辑，只点确认，不点提交/保存）。其它必填项不乱填，
+    /// 填完停下并 toast 提示。开关关/新扫码后不再填。
+    private func fillOfflineTransferAfterNavigation(value: String, scanToken: Int) {
+        Task { @MainActor [weak self] in
+            for _ in 0..<20 {
+                guard let self,
+                      self.offlineScanToken == scanToken,
+                      self.offlineScanToTransferEnabled else { return }
+                let snapshot = await self.offlineScanSnapshot(
+                    value: value, targetTitle: "下线驳运")
+                if Task.isCancelled { return }
+                guard self.offlineScanToken == scanToken,
+                      self.offlineScanToTransferEnabled else { return }
+                if snapshot?["title"] == "下线驳运",
+                   snapshot?["hasVin"] == "1" {
+                    self.performFillScannedValue(
+                        value, scanToken: scanToken, offlineBaseline: nil,
+                        toastLabel: "已自动填入下线驳运")
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if Task.isCancelled { return }
+            }
+            guard let self,
+                  self.offlineScanToken == scanToken,
+                  self.offlineScanToTransferEnabled else { return }
+            self.showToast("未找到下线驳运 VIN 输入框，请手动填入 \(value)")
+        }
+    }
+
     private func performFillScannedValue(_ value: String, scanToken: Int,
-                                         offlineBaseline: String?) {
+                                         offlineBaseline: String?,
+                                         toastLabel: String = "已填入") {
         guard let data = try? JSONSerialization.data(withJSONObject: [value]),
               let json = String(data: data, encoding: .utf8) else {
             if offlineBaseline != nil, offlineScanToken == scanToken {
@@ -581,12 +623,12 @@ final class WebViewModel: NSObject, ObservableObject {
                     if self.offlineScanToken == scanToken {
                         self.offlineFillSucceededToken = scanToken
                     }
-                    self.showToast("已填入 \(value) 并点确认")
+                    self.showToast("\(toastLabel) \(value) 并点确认")
                 case "filled":
                     if self.offlineScanToken == scanToken {
                         self.offlineFillSucceededToken = scanToken
                     }
-                    self.showToast("已填入 \(value)")
+                    self.showToast("\(toastLabel) \(value)")
                 default:
                     if offlineBaseline != nil,
                        self.offlineScanToken == scanToken {
@@ -2030,7 +2072,7 @@ struct ContentView: View {
                     Toggle("点 VIN 框扫码", isOn: $model.vinTapScanEnabled)
                     Toggle("下线扫描后进驳运", isOn: $model.offlineScanToTransferEnabled)
                 } footer: {
-                    Text("打开软件到登录页自动填入并点登录；有验证码时只填账号密码，输完验证码自己点登录。点 VIN 输入框自动打开扫码，扫到填后 6 位并自动点确认；扫码取消后下一次点框可手动输入。下线扫描出现新的扫描成功信息后，自动进入下线驳运。")
+                    Text("打开软件到登录页自动填入并点登录；有验证码时只填账号密码，输完验证码自己点登录。点 VIN 输入框自动打开扫码，扫到填后 6 位并自动点确认；扫码取消后下一次点框可手动输入。下线扫描出现新的扫描成功信息后，自动进入下线驳运并填入后 6 位、自动点确认。")
                 }
                 if model.savedUsername != nil {
                     Section {
