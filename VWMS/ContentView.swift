@@ -167,7 +167,11 @@ final class WebViewModel: NSObject, ObservableObject {
     /// 其次扫码前聚焦的、当前聚焦的，再找第一个可见文本输入框。
     /// 填入后触发 input/change、Enter 按键、blur，促使页面自动查询加载；
     /// 绝不自动点提交/确认按钮，入库出库由用户自己确认。
-    func fillScannedValue(_ value: String) {
+    /// 系统里只要车架号后 6 位：扫码结果取最后 6 位填入，
+    /// 剪贴板和提示也都是这后 6 位；结果不足 6 位则原样填入。
+    func fillScannedValue(_ rawValue: String) {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = trimmed.count > 6 ? String(trimmed.suffix(6)) : trimmed
         UIPasteboard.general.string = value
         guard let data = try? JSONSerialization.data(withJSONObject: [value]),
               let json = String(data: data, encoding: .utf8) else {
@@ -849,7 +853,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         torchButton.addTarget(self, action: #selector(torchTapped), for: .touchUpInside)
         view.addSubview(torchButton)
 
-        hintLabel.text = "对准车架号条码或二维码，扫到自动填入"
+        hintLabel.text = "对准车架号条码或二维码，扫到自动填入后6位"
         hintLabel.textColor = .white
         hintLabel.font = .systemFont(ofSize: 15, weight: .medium)
         hintLabel.textAlignment = .center
