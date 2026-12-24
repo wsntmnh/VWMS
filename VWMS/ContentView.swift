@@ -90,6 +90,18 @@ final class WebViewModel: NSObject, ObservableObject {
     @Published var autoLoginEnabled: Bool {
         didSet { UserDefaults.standard.set(autoLoginEnabled, forKey: "vwms.autologin.enabled") }
     }
+    /// 点 VIN 输入框自动打开原生扫码（拦截键盘）；账号页可关。
+    @Published var vinTapScanEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(vinTapScanEnabled, forKey: "vwms.vintapscan.enabled")
+            pushVinTapScanSetting()
+        }
+    }
+    /// VIN 框点击请求打开扫码的回调（ContentView 设置）。
+    var onRequestScan: (() -> Void)?
+    /// 本次扫码是否由点 VIN 框触发（取消后下一次点框放行手输）。
+    private var vinTapScanActive = false
+    private var lastVinTapScanAt: Date?
     @Published var pendingSaveCredential: SavedCredential?
     /// 快捷目标页路由记忆：子项名 → URL。手动进过一次目标页后记住，
     /// 之后快捷优先直接跳路由，不再依赖模拟点击一级模块（首页点击无效的兜底）。
@@ -114,9 +126,11 @@ final class WebViewModel: NSObject, ObservableObject {
 
     override init() {
         UserDefaults.standard.register(defaults: ["vwms.autofill.enabled": true,
-                                                  "vwms.autologin.enabled": true])
+                                                  "vwms.autologin.enabled": true,
+                                                  "vwms.vintapscan.enabled": true])
         autoFillEnabled = UserDefaults.standard.bool(forKey: "vwms.autofill.enabled")
         autoLoginEnabled = UserDefaults.standard.bool(forKey: "vwms.autologin.enabled")
+        vinTapScanEnabled = UserDefaults.standard.bool(forKey: "vwms.vintapscan.enabled")
         savedUsername = CredentialStore.load()?.username
         let config = WKWebViewConfiguration()
         // 默认数据存储：Cookie 持久化，登录一次后保持登录。
@@ -132,6 +146,11 @@ final class WebViewModel: NSObject, ObservableObject {
             WKUserScript(source: Self.routeScript,
                          injectionTime: .atDocumentEnd,
                          forMainFrameOnly: true))
+        config.userContentController.addUserScript(
+            WKUserScript(source: Self.vinTapScript(
+                            enabled: UserDefaults.standard.bool(forKey: "vwms.vintapscan.enabled")),
+                         injectionTime: .atDocumentEnd,
+                         forMainFrameOnly: false))
         webView = WKWebView(frame: .zero, configuration: config)
         super.init()
         config.userContentController.add(WeakScriptMessageHandler(self), name: "vwmsCred")
@@ -191,7 +210,8 @@ final class WebViewModel: NSObject, ObservableObject {
     /// （操作页形态：VIN 标签 +「请输入VIN」输入框 + 扫码图标），
     /// 其次扫码前聚焦的、当前聚焦的，再找第一个可见文本输入框。
     /// 填入后触发 input/change、Enter 按键、blur，促使页面自动查询加载；
-    /// 绝不自动点提交/确认按钮，入库出库由用户自己确认。
+    /// 之后轮询约 3 秒，页面出现文字恰为「确认」的按钮时自动点一次
+    /// （Ws 要求扫完自动点确认）；只点「确认」，不点提交/保存/入库等。
     /// 系统里只要车架号后 6 位：扫码结果取最后 6 位填入，
     /// 剪贴板和提示也都是这后 6 位；结果不足 6 位则原样填入。
     func fillScannedValue(_ rawValue: String) {
@@ -204,7 +224,6 @@ final class WebViewModel: NSObject, ObservableObject {
             return
         }
         let js = """
-        (function(){
           var v = \(json)[0];
           function docs(root, out){
             out.push(root);
@@ -261,6 +280,60 @@ final class WebViewModel: NSObject, ObservableObject {
             }
           }
           if (!target) return 'nofield';
+          function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+          function normText(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
+          function confirmButton(){
+            var best = null, bestArea = 0;
+            for (var d = 0; d < allDocs.length; d++) {
+              var els = allDocs[d].querySelectorAll(
+                'button, a, [role="button"], input[type="button"], input[type="submit"], div, span');
+              for (var i = 0; i < els.length; i++) {
+                var el = els[i];
+                if (el.disabled) continue;
+                var text = normText(el.innerText || el.textContent || el.value || '');
+                if (text !== '确认') continue;
+                var r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                var st = el.ownerDocument.defaultView.getComputedStyle(el);
+                if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+                var area = r.width * r.height;
+                if (!best || area < bestArea) { best = el; bestArea = area; }
+              }
+            }
+            return best;
+          }
+          function tapEl(el){
+            var r = el.getBoundingClientRect();
+            var x = r.left + r.width / 2, y = r.top + r.height / 2;
+            var win = el.ownerDocument.defaultView || window;
+            ['pointerdown','mousedown','touchstart','pointerup','mouseup','touchend','click']
+              .forEach(function(type){
+                var ev = null;
+                try {
+                  if (type.indexOf('pointer') === 0 && win.PointerEvent) {
+                    ev = new win.PointerEvent(type, {bubbles:true, cancelable:true, composed:true,
+                      clientX:x, clientY:y, pointerId:1, pointerType:'touch', isPrimary:true});
+                  } else if (type.indexOf('touch') === 0 && win.TouchEvent) {
+                    var touch = null;
+                    try { touch = new win.Touch({identifier:1, target:el,
+                      clientX:x, clientY:y, screenX:x, screenY:y, pageX:x, pageY:y}); } catch(e) {}
+                    var touches = touch ? [touch] : [];
+                    ev = new win.TouchEvent(type, {bubbles:true, cancelable:true, composed:true,
+                      touches:(type === 'touchend' ? [] : touches),
+                      targetTouches:(type === 'touchend' ? [] : touches),
+                      changedTouches:touches});
+                  } else if (win.MouseEvent) {
+                    ev = new win.MouseEvent(type, {bubbles:true, cancelable:true, composed:true,
+                      clientX:x, clientY:y, button:0, buttons:1, view:win});
+                  }
+                } catch(e) { ev = null; }
+                if (!ev) {
+                  ev = el.ownerDocument.createEvent('Event');
+                  ev.initEvent(type, true, true);
+                }
+                try { el.dispatchEvent(ev); } catch(e) {}
+              });
+          }
           target.focus();
           if (target.isContentEditable) {
             target.textContent = v;
@@ -289,14 +362,28 @@ final class WebViewModel: NSObject, ObservableObject {
           });
           target.blur();
           target.removeAttribute('data-vwms-target');
+          // 轮询约 3 秒等「确认」按钮出现（查询结果/弹窗），出现点一次。
+          var waited = 0;
+          while (waited <= 3000) {
+            var btn = confirmButton();
+            if (btn) { tapEl(btn); return 'confirmed'; }
+            await sleep(250);
+            waited += 250;
+          }
           return 'filled';
-        })()
         """
-        webView.evaluateJavaScript(js) { [weak self] result, _ in
+        webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { [weak self] result in
             DispatchQueue.main.async {
-                if (result as? String) == "filled" {
-                    self?.showToast("已填入 \(value)，确认后再提交")
-                } else {
+                var code = ""
+                if case .success(let value) = result, let text = value as? String {
+                    code = text
+                }
+                switch code {
+                case "confirmed":
+                    self?.showToast("已填入 \(value) 并点确认")
+                case "filled":
+                    self?.showToast("已填入 \(value)")
+                default:
                     self?.showToast("已复制 \(value)，点输入框长按粘贴")
                 }
             }
@@ -691,6 +778,105 @@ final class WebViewModel: NSObject, ObservableObject {
         }
     }
 
+    // MARK: 点 VIN 框自动扫码
+
+    /// 注入网页：点/聚焦 placeholder 含 VIN 的输入框时拦截键盘，
+    /// 通知原生打开扫码。扫码取消后原生调 __vwmsVinTapSkipNext，
+    /// 下一次点框放行手动输入，再下一次恢复拦截。
+    static func vinTapScript(enabled: Bool) -> String {
+        return """
+        (function(){
+          if (window.__vwmsVinTapInstalled) return;
+          window.__vwmsVinTapInstalled = true;
+          window.__vwmsVinTapScanEnabled = \(enabled ? "true" : "false");
+          var skipNext = false;
+          var allowUntil = 0;
+          var awaiting = false;
+          var lastPointerAt = 0;
+          window.__vwmsVinTapSkipNext = function(){ skipNext = true; awaiting = false; };
+          window.__vwmsVinTapReset = function(){ awaiting = false; };
+          function isVinInput(el){
+            if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return false;
+            if (el.disabled || el.readOnly) return false;
+            var ph = (el.getAttribute('placeholder') || '').toUpperCase();
+            return ph.indexOf('VIN') >= 0;
+          }
+          function handle(el, e){
+            if (!window.__vwmsVinTapScanEnabled) return false;
+            if (!isVinInput(el)) return false;
+            var now = Date.now();
+            if (now < allowUntil) return false;
+            if (skipNext) {
+              skipNext = false;
+              allowUntil = now + 1200;
+              return false;
+            }
+            if (e) { e.preventDefault(); e.stopPropagation(); }
+            try { el.blur(); } catch(err) {}
+            if (awaiting) return true;
+            awaiting = true;
+            setTimeout(function(){ awaiting = false; }, 4000);
+            try {
+              window.webkit.messageHandlers.vwmsCred.postMessage({type: 'vinTapScan'});
+            } catch(err) { awaiting = false; }
+            return true;
+          }
+          ['pointerdown', 'touchstart'].forEach(function(type){
+            document.addEventListener(type, function(e){
+              lastPointerAt = Date.now();
+              handle(e.target, e);
+            }, true);
+          });
+          document.addEventListener('focusin', function(e){
+            // 指针事件已处理过的聚焦不重复拦截；纯键盘/程序聚焦才走这里。
+            if (Date.now() - lastPointerAt < 800) return;
+            if (handle(e.target, null)) {
+              try { e.target.blur(); } catch(err) {}
+            }
+          }, true);
+        })();
+        """
+    }
+
+    func pushVinTapScanSetting() {
+        let flag = vinTapScanEnabled ? "true" : "false"
+        webView.evaluateJavaScript(
+            "window.__vwmsVinTapScanEnabled = \(flag);", completionHandler: nil)
+    }
+
+    /// 网页点 VIN 框请求扫码：开关开且不重复时通知界面打开扫码页。
+    func handleVinTapScanRequest() {
+        guard vinTapScanEnabled else { return }
+        let now = Date()
+        if let last = lastVinTapScanAt, now.timeIntervalSince(last) < 1.5 { return }
+        lastVinTapScanAt = now
+        vinTapScanActive = true
+        onRequestScan?()
+    }
+
+    /// 扫码成功：清等待标记，下次点 VIN 框继续扫码。
+    func scanCompleted() {
+        vinTapScanActive = false
+        webView.evaluateJavaScript(
+            "window.__vwmsVinTapReset && window.__vwmsVinTapReset();",
+            completionHandler: nil)
+    }
+
+    /// 扫码取消：若是点 VIN 框触发的，下一次点框放行手动输入。
+    func scanCancelled() {
+        if vinTapScanActive {
+            vinTapScanActive = false
+            webView.evaluateJavaScript(
+                "window.__vwmsVinTapSkipNext && window.__vwmsVinTapSkipNext();",
+                completionHandler: nil)
+            showToast("已取消，再点 VIN 框可手动输入")
+        } else {
+            webView.evaluateJavaScript(
+                "window.__vwmsVinTapReset && window.__vwmsVinTapReset();",
+                completionHandler: nil)
+        }
+    }
+
     // MARK: 账号密码自动记录与填充
 
     /// 注入网页：检测密码框；点登录/提交/回车时把账号密码发给原生；
@@ -1068,6 +1254,7 @@ extension WebViewModel: WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         syncState()
+        pushVinTapScanSetting()
         autoFillCredential()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             self?.autoFillCredential()
@@ -1231,6 +1418,8 @@ extension WebViewModel: WKScriptMessageHandler {
                let child = body["child"] as? String,
                let url = body["url"] as? String {
                 self.rememberRoute(child: child, url: url)
+            } else if type == "vinTapScan" {
+                self.handleVinTapScanRequest()
             } else if type == "loginReady" {
                 self.autoFillCredential()
             } else if type == "credential",
@@ -1510,13 +1699,20 @@ struct ContentView: View {
             ScannerView(
                 onScan: { value in
                     showingScanner = false
+                    model.scanCompleted()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                         model.fillScannedValue(value)
                     }
                 },
-                onCancel: { showingScanner = false }
+                onCancel: {
+                    showingScanner = false
+                    model.scanCancelled()
+                }
             )
             .ignoresSafeArea()
+        }
+        .onAppear {
+            model.onRequestScan = { showingScanner = true }
         }
         .sheet(isPresented: $showingAccount) {
             accountSheet
@@ -1589,7 +1785,7 @@ struct ContentView: View {
                         .disabled(model.isQuickNavigating)
                     }
                 } footer: {
-                    Text("首次手动进一次目标页，之后快捷可从首页直达（带勾的已记住，已记住 \(Self.quickShortcuts.filter { model.rememberedRoutes[$0.child] != nil }.count) 个）。提交确认仍由你自己点。")
+                    Text("首次手动进一次目标页，之后快捷可从首页直达（带勾的已记住，已记住 \(Self.quickShortcuts.filter { model.rememberedRoutes[$0.child] != nil }.count) 个）。扫码填入后自动点「确认」。")
                 }
             }
             .navigationTitle("快捷")
@@ -1621,8 +1817,9 @@ struct ContentView: View {
                     Toggle("自动填充账号密码", isOn: $model.autoFillEnabled)
                     Toggle("自动登录", isOn: $model.autoLoginEnabled)
                         .disabled(!model.autoFillEnabled)
+                    Toggle("点 VIN 框扫码", isOn: $model.vinTapScanEnabled)
                 } footer: {
-                    Text("打开软件到登录页自动填入并点登录；有验证码时只填账号密码，输完验证码自己点登录。")
+                    Text("打开软件到登录页自动填入并点登录；有验证码时只填账号密码，输完验证码自己点登录。点 VIN 输入框自动打开扫码，扫到填后 6 位并自动点确认；扫码取消后下一次点框可手动输入。")
                 }
                 if model.savedUsername != nil {
                     Section {
