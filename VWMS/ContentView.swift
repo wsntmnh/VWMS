@@ -73,6 +73,40 @@ final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
+// MARK: - 启动页面
+
+/// 打开软件登录成功/首页加载后自动直达的页面（账号页可改，持久化）。
+enum StartupPage: String, CaseIterable, Identifiable {
+    case offlineScan
+    case inboundScan
+    case outboundScan
+    case inventoryQuery
+    case home
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .offlineScan: return "下线扫描"
+        case .inboundScan: return "入库扫描"
+        case .outboundScan: return "出库扫描"
+        case .inventoryQuery: return "库存查询"
+        case .home: return "首页"
+        }
+    }
+
+    /// 一级模块 → 二级子项；首页不需要导航。
+    var route: (parent: String, child: String)? {
+        switch self {
+        case .offlineScan: return ("下线管理", "下线扫描")
+        case .inboundScan: return ("入库管理", "入库扫描")
+        case .outboundScan: return ("出库管理", "出库扫描")
+        case .inventoryQuery: return ("库存管理", "库存查询")
+        case .home: return nil
+        }
+    }
+}
+
 // MARK: - 网页模型
 
 final class WebViewModel: NSObject, ObservableObject {
@@ -91,6 +125,12 @@ final class WebViewModel: NSObject, ObservableObject {
         didSet { UserDefaults.standard.set(autoLoginEnabled, forKey: "vwms.autologin.enabled") }
     }
     @Published var pendingSaveCredential: SavedCredential?
+    @Published var startupPage: StartupPage {
+        didSet { UserDefaults.standard.set(startupPage.rawValue, forKey: "vwms.startup.page") }
+    }
+    /// 启动直达只在每次启动首次到达首页时跳一次；之后手动返回首页不再拽回去。
+    private var startupNavigationDone = false
+    private var startupNavigationAttempts = 0
     private var declinedFingerprints: Set<String> = []
     /// 自动登录防循环：上次自动点击登录的时间与在途标记。
     private var lastAutoLoginAttemptAt: Date?
@@ -105,6 +145,9 @@ final class WebViewModel: NSObject, ObservableObject {
                                                   "vwms.autologin.enabled": true])
         autoFillEnabled = UserDefaults.standard.bool(forKey: "vwms.autofill.enabled")
         autoLoginEnabled = UserDefaults.standard.bool(forKey: "vwms.autologin.enabled")
+        startupPage = StartupPage(
+            rawValue: UserDefaults.standard.string(forKey: "vwms.startup.page") ?? ""
+        ) ?? .offlineScan
         savedUsername = CredentialStore.load()?.username
         let config = WKWebViewConfiguration()
         // 默认数据存储：Cookie 持久化，登录一次后保持登录。
@@ -296,7 +339,8 @@ final class WebViewModel: NSObject, ObservableObject {
     /// 已在二级页时直接点子项；找不到时点「首页」或自动返回上一级
     /// （最多 2 级）再重试；仍找不到提示手动点。只点菜单入口，
     /// 不点任何提交/确认按钮。
-    func quickNavigate(parent: String, child: String) {
+    func quickNavigate(parent: String, child: String,
+                       completion: ((Bool) -> Void)? = nil) {
         guard !isQuickNavigating else { return }
         isQuickNavigating = true
         showToast("正在打开\(child)…")
@@ -431,12 +475,83 @@ final class WebViewModel: NSObject, ObservableObject {
                 case .success(let value):
                     if (value as? String) == "ok" {
                         self.showToast("已打开\(child)")
+                        completion?(true)
                     } else {
                         self.showToast("没找到\(child)入口，请手动点")
+                        completion?(false)
                     }
                 case .failure:
                     self.showToast("没找到\(child)入口，请手动点")
+                    completion?(false)
                 }
+            }
+        }
+    }
+
+    // MARK: 启动直达
+
+    /// 首页已加载（登录成功或 Cookie 保持登录）：自动跳到启动页面。
+    /// 只跳一次：成功或重试 3 次仍失败后标记完成，之后手动返回
+    /// 首页不会再被拽回去；启动页面选「首页」则不跳。
+    func handleHomeReady() {
+        guard !startupNavigationDone, !isQuickNavigating else { return }
+        guard let route = startupPage.route else {
+            startupNavigationDone = true
+            return
+        }
+        guard startupNavigationAttempts < 3 else {
+            startupNavigationDone = true
+            return
+        }
+        startupNavigationAttempts += 1
+        // 等首页菜单渲染稳定再点，避免点到未就绪的元素。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, !self.startupNavigationDone, !self.isQuickNavigating else { return }
+            self.quickNavigate(parent: route.parent, child: route.child) { [weak self] ok in
+                guard let self else { return }
+                if ok || self.startupNavigationAttempts >= 3 {
+                    self.startupNavigationDone = true
+                } else {
+                    // 失败时确认还停在首页才重试，用户已手动进其它页就不拽。
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                        self?.checkStartupHome()
+                    }
+                }
+            }
+        }
+    }
+
+    /// 兜底检测：页面上同时出现至少 3 个一级模块且没有密码框，
+    /// 判定已到首页（二级页只有标题一个模块名，不会误判）。
+    func checkStartupHome() {
+        guard !startupNavigationDone else { return }
+        let js = """
+        (function(){
+          var modules = ['下线管理','入库管理','备车管理','出库管理',
+                         '库存管理','库内管理','选装车管理'];
+          var found = {};
+          var els = document.querySelectorAll('a, button, div, span, li, p, td');
+          for (var i = 0; i < els.length; i++) {
+            var el = els[i];
+            var t = ((el.innerText || el.textContent || '') + '').trim();
+            if (modules.indexOf(t) < 0 || found[t]) continue;
+            var r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            var s = getComputedStyle(el);
+            if (s.display === 'none' || s.visibility === 'hidden') continue;
+            found[t] = true;
+          }
+          var inputs = document.querySelectorAll('input[type=password]');
+          for (var j = 0; j < inputs.length; j++) {
+            var pr = inputs[j].getBoundingClientRect();
+            if (pr.width > 0 && pr.height > 0) return false;
+          }
+          return Object.keys(found).length >= 3;
+        })()
+        """
+        webView.evaluateJavaScript(js) { [weak self] result, _ in
+            if (result as? Bool) == true {
+                self?.handleHomeReady()
             }
         }
     }
@@ -484,6 +599,20 @@ final class WebViewModel: NSObject, ObservableObject {
           try { window.webkit.messageHandlers.vwmsCred.postMessage({type:'loginReady'}); } catch(e) {}
         }
       }
+      // 首页判定：至少 3 个一级模块可见且无密码框（登录成功进首页时通知原生直达启动页）。
+      function homeReady(){
+        if (fields()) return false;
+        var modules = ['下线管理','入库管理','备车管理','出库管理',
+                       '库存管理','库内管理','选装车管理'];
+        var found = {};
+        var els = document.querySelectorAll('a, button, div, span, li, p, td');
+        for (var i = 0; i < els.length; i++) {
+          var t = ((els[i].innerText || els[i].textContent || '') + '').trim();
+          if (modules.indexOf(t) < 0 || found[t]) continue;
+          if (visible(els[i])) found[t] = true;
+        }
+        return Object.keys(found).length >= 3;
+      }
       document.addEventListener('submit', function(){ send(); }, true);
       document.addEventListener('click', function(e){
         var el = e.target && e.target.closest ? e.target.closest('button, input[type=submit], a, [role=button]') : null;
@@ -495,10 +624,14 @@ final class WebViewModel: NSObject, ObservableObject {
         if (e.key === 'Enter' && e.target && (e.target.type || '').toLowerCase() === 'password') send();
       }, true);
       var lastReady = 0;
+      var lastHomeReady = 0;
       function checkReady(){
         var now = Date.now();
-        if (now - lastReady < 1500) return;
-        if (fields()) { lastReady = now; ready(); }
+        if (now - lastReady >= 1500 && fields()) { lastReady = now; ready(); }
+        if (now - lastHomeReady >= 1500 && homeReady()) {
+          lastHomeReady = now;
+          try { window.webkit.messageHandlers.vwmsCred.postMessage({type:'homeReady'}); } catch(e) {}
+        }
       }
       try {
         new MutationObserver(checkReady).observe(document.documentElement, {childList:true, subtree:true});
@@ -715,6 +848,13 @@ extension WebViewModel: WKNavigationDelegate, WKUIDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             self?.autoFillCredential()
         }
+        // 已保持登录时首页直接加载：兜底检测后直达启动页面（只跳一次）。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            self?.checkStartupHome()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+            self?.checkStartupHome()
+        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -872,6 +1012,8 @@ extension WebViewModel: WKScriptMessageHandler {
             guard let self else { return }
             if type == "loginReady" {
                 self.autoFillCredential()
+            } else if type == "homeReady" {
+                if message.frameInfo.isMainFrame { self.handleHomeReady() }
             } else if type == "credential",
                       let username = body["username"] as? String,
                       let password = body["password"] as? String,
@@ -1251,6 +1393,15 @@ struct ContentView: View {
                     }
                 }
                 Section {
+                    Picker("启动页面", selection: $model.startupPage) {
+                        ForEach(StartupPage.allCases) { page in
+                            Text(page.label).tag(page)
+                        }
+                    }
+                } footer: {
+                    Text("打开软件登录后自动进入所选页面，只跳一次，手动返回首页不会再被拽回去。改完下次打开软件生效。")
+                }
+                Section {
                     Toggle("自动填充账号密码", isOn: $model.autoFillEnabled)
                     Toggle("自动登录", isOn: $model.autoLoginEnabled)
                         .disabled(!model.autoFillEnabled)
@@ -1273,7 +1424,7 @@ struct ContentView: View {
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
     }
 
     private var toolbar: some View {
