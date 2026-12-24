@@ -517,16 +517,38 @@ final class WebViewModel: NSObject, ObservableObject {
           return false;
         }
         function navTitle(){
+          if (norm(document.title || '') === norm(child)) return norm(child);
           var sels = ['.van-nav-bar__title', '[class*="nav-bar__title"]',
-                      '[class*="navbar__title"]', '[class*="navBar__title"]'];
+                      '[class*="navbar__title"]', '[class*="navBar__title"]',
+                      '[class*="nav-title"]', '[class*="page-title"]',
+                      '[class*="header-title"]', '.van-nav-bar .van-ellipsis'];
           var all = docs(document, []);
           for (var d = 0; d < all.length; d++) {
             for (var s = 0; s < sels.length; s++) {
               var els = [];
               try { els = all[d].querySelectorAll(sels[s]); } catch(e) {}
               for (var i = 0; i < els.length; i++) {
-                if (visible(els[i])) return norm(els[i].innerText || els[i].textContent || '');
+                if (visible(els[i]) &&
+                    norm(els[i].innerText || els[i].textContent || '') === norm(child)) {
+                  return norm(child);
+                }
               }
+            }
+          }
+          // 顶部 18% 区域大字号精确文字（与路由学习脚本同一判定）。
+          var topLimit = (window.innerHeight || 0) * 0.18;
+          for (var d2 = 0; d2 < all.length; d2++) {
+            var els2 = all[d2].querySelectorAll(
+              'div, span, p, h1, h2, h3, header, nav, section, a');
+            for (var j = 0; j < els2.length; j++) {
+              var el = els2[j];
+              if (norm(el.innerText || el.textContent || '') !== norm(child)) continue;
+              if (!visible(el)) continue;
+              var r = el.getBoundingClientRect();
+              if (r.top < 0 || r.top > topLimit) continue;
+              var win = el.ownerDocument.defaultView || window;
+              var size = parseFloat(win.getComputedStyle(el).fontSize) || 0;
+              if (size >= 14) return norm(child);
             }
           }
           return '';
@@ -540,9 +562,7 @@ final class WebViewModel: NSObject, ObservableObject {
           if (arrived()) return 'ok';
           try {
             var u = new URL(savedRoute);
-            if (u.origin === location.origin && u.hash && u.hash !== location.hash) {
-              location.hash = u.hash;
-            } else if (u.href !== location.href) {
+            if (u.origin === location.origin && u.href !== location.href) {
               location.href = u.href;
             }
           } catch(e) {}
@@ -707,31 +727,73 @@ final class WebViewModel: NSObject, ObservableObject {
     """
 
 
-    /// 注入网页：监听 hash 路由与导航栏标题，标题命中快捷目标页时
-    /// 把当前 URL 报给原生持久化，之后快捷可从首页直达。
+    /// 注入网页：轮询 + MutationObserver 持续检测当前页标题，
+    /// 多路判定（document.title / 导航标题选择器 / 视口顶部大字号
+    /// 精确文字，VIN 输入框佐证），命中快捷目标页即把完整 URL
+    /// 报给原生持久化。1.2.5 只认 .van-nav-bar__title 等选择器，
+    /// 真机标题元素不命中导致路由没记住，故放宽判定。
     static let routeScript = """
     (function(){
       if (window.__vwmsRouteInstalled) return;
       window.__vwmsRouteInstalled = true;
       var targets = ['入库扫描','出库扫描','库存查询','下线扫描','入库检查','出库PDI检查'];
       function norm(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
-      function navTitle(){
+      function visible(el){
+        if (!el || !el.getBoundingClientRect) return false;
+        var r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        var st = getComputedStyle(el);
+        return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+      }
+      function hasVinInput(){
+        var list = document.querySelectorAll('input, textarea');
+        for (var i = 0; i < list.length; i++) {
+          var ph = (list[i].getAttribute('placeholder') || '').toUpperCase();
+          if (ph.indexOf('VIN') >= 0 && visible(list[i])) return true;
+        }
+        return false;
+      }
+      function detectTitle(){
+        var dt = norm(document.title || '');
+        if (targets.indexOf(dt) >= 0) return dt;
         var sels = ['.van-nav-bar__title', '[class*="nav-bar__title"]',
-                    '[class*="navbar__title"]', '[class*="navBar__title"]'];
+                    '[class*="navbar__title"]', '[class*="navBar__title"]',
+                    '[class*="nav-title"]', '[class*="page-title"]',
+                    '[class*="header-title"]', 'header h1', 'header h2',
+                    '.van-nav-bar .van-ellipsis'];
         for (var s = 0; s < sels.length; s++) {
           var els = [];
           try { els = document.querySelectorAll(sels[s]); } catch(e) {}
           for (var i = 0; i < els.length; i++) {
-            var r = els[i].getBoundingClientRect();
-            if (r.width > 0 && r.height > 0) return norm(els[i].innerText || els[i].textContent || '');
+            if (!visible(els[i])) continue;
+            var t = norm(els[i].innerText || els[i].textContent || '');
+            if (targets.indexOf(t) >= 0) return t;
           }
         }
-        return '';
+        // 顶部区域大字号精确文字：操作页标题在视口顶部居中，
+        // 二级页同名卡片在更下方，不会误报。
+        var vin = hasVinInput();
+        var topLimit = (window.innerHeight || 0) * 0.18;
+        var all = document.querySelectorAll(
+          'div, span, p, h1, h2, h3, header, nav, section, a');
+        var best = '', bestSize = 0;
+        for (var j = 0; j < all.length; j++) {
+          var el = all[j];
+          var text = norm(el.innerText || el.textContent || '');
+          if (targets.indexOf(text) < 0) continue;
+          if (!visible(el)) continue;
+          var r = el.getBoundingClientRect();
+          if (r.top < 0 || r.top > topLimit) continue;
+          var size = parseFloat(getComputedStyle(el).fontSize) || 0;
+          if (size < (vin ? 14 : 16)) continue;
+          if (size > bestSize) { best = text; bestSize = size; }
+        }
+        return best;
       }
       var lastSent = '';
       function check(){
-        var title = navTitle();
-        if (targets.indexOf(title) < 0) return;
+        var title = detectTitle();
+        if (!title) { lastSent = ''; return; }
         var key = title + '|' + location.href;
         if (key === lastSent) return;
         lastSent = key;
@@ -743,7 +805,7 @@ final class WebViewModel: NSObject, ObservableObject {
       var timer = null;
       function schedule(){
         if (timer) return;
-        timer = setTimeout(function(){ timer = null; check(); }, 400);
+        timer = setTimeout(function(){ timer = null; check(); }, 300);
       }
       window.addEventListener('hashchange', schedule);
       window.addEventListener('popstate', schedule);
@@ -751,8 +813,9 @@ final class WebViewModel: NSObject, ObservableObject {
         new MutationObserver(schedule).observe(document.documentElement,
           {childList: true, subtree: true, characterData: true});
       } catch(e) {}
-      setTimeout(check, 500);
-      setTimeout(check, 1500);
+      setInterval(check, 800);
+      setTimeout(check, 300);
+      setTimeout(check, 1200);
     })();
     """
 
@@ -1491,7 +1554,7 @@ struct ContentView: View {
                         .disabled(model.isQuickNavigating)
                     }
                 } footer: {
-                    Text("首次手动进一次目标页，之后快捷可从首页直达（带勾的已记住）。提交确认仍由你自己点。")
+                    Text("首次手动进一次目标页，之后快捷可从首页直达（带勾的已记住，已记住 \(model.rememberedRoutes.count) 个）。提交确认仍由你自己点。")
                 }
             }
             .navigationTitle("快捷")
