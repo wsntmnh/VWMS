@@ -97,18 +97,35 @@ final class WebViewModel: NSObject, ObservableObject {
             pushVinTapScanSetting()
         }
     }
+    /// 下线扫描出现新的扫描成功信息后，自动进入下线驳运；账号页可关。
+    @Published var offlineScanToTransferEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(offlineScanToTransferEnabled,
+                                      forKey: "vwms.offlineScanToTransfer.enabled")
+            if !offlineScanToTransferEnabled {
+                offlineScanToken += 1
+                offlineTransferWatchTask?.cancel()
+                offlineTransferWatchTask = nil
+            }
+        }
+    }
     /// VIN 框点击请求打开扫码的回调（ContentView 设置）。
     var onRequestScan: (() -> Void)?
     /// 本次扫码是否由点 VIN 框触发（取消后下一次点框放行手输）。
     private var vinTapScanActive = false
     private var lastVinTapScanAt: Date?
+    /// 下线扫描成功监听：每次扫码一个 token，新扫码/关开关使旧监听失效，
+    /// 保证每次扫码最多自动进一次下线驳运。
+    private var offlineScanToken = 0
+    private var offlineFillSucceededToken: Int?
+    private var offlineTransferWatchTask: Task<Void, Never>?
     @Published var pendingSaveCredential: SavedCredential?
     /// 快捷目标页路由记忆：子项名 → URL。手动进过一次目标页后记住，
     /// 之后快捷优先直接跳路由，不再依赖模拟点击一级模块（首页点击无效的兜底）。
     @Published var rememberedRoutes: [String: String] =
         UserDefaults.standard.dictionary(forKey: "vwms.quick.routes") as? [String: String] ?? [:]
     static let quickRouteTargets: Set<String> = [
-        "入库扫描", "入库检查",
+        "入库扫描", "入库检查", "下线扫描",
         "下线驳运", "入库驳运", "无计划移位（驳运）"
     ]
     /// 子项别名：页面写法可能与快捷名不一致时兼容匹配（规范名 → 页面可能写法）。
@@ -127,10 +144,13 @@ final class WebViewModel: NSObject, ObservableObject {
     override init() {
         UserDefaults.standard.register(defaults: ["vwms.autofill.enabled": true,
                                                   "vwms.autologin.enabled": true,
-                                                  "vwms.vintapscan.enabled": true])
+                                                  "vwms.vintapscan.enabled": true,
+                                                  "vwms.offlineScanToTransfer.enabled": true])
         autoFillEnabled = UserDefaults.standard.bool(forKey: "vwms.autofill.enabled")
         autoLoginEnabled = UserDefaults.standard.bool(forKey: "vwms.autologin.enabled")
         vinTapScanEnabled = UserDefaults.standard.bool(forKey: "vwms.vintapscan.enabled")
+        offlineScanToTransferEnabled =
+            UserDefaults.standard.bool(forKey: "vwms.offlineScanToTransfer.enabled")
         savedUsername = CredentialStore.load()?.username
         let config = WKWebViewConfiguration()
         // 默认数据存储：Cookie 持久化，登录一次后保持登录。
@@ -218,8 +238,184 @@ final class WebViewModel: NSObject, ObservableObject {
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let value = trimmed.count > 6 ? String(trimmed.suffix(6)) : trimmed
         UIPasteboard.general.string = value
+        offlineScanToken += 1
+        let scanToken = offlineScanToken
+        offlineFillSucceededToken = nil
+        offlineTransferWatchTask?.cancel()
+        offlineTransferWatchTask = nil
+        guard offlineScanToTransferEnabled else {
+            performFillScannedValue(value, scanToken: scanToken, offlineBaseline: nil)
+            return
+        }
+        // 填入前先记下下线扫描页已有的成功信息签名。之后只有签名变化
+        // （本次扫码新出现的成功信息）才自动进下线驳运，进页面时看到的
+        // 旧成功记录不会误跳。
+        fetchOfflineScanSnapshot(value: value) { [weak self] snapshot in
+            guard let self, self.offlineScanToken == scanToken else { return }
+            var baseline: String?
+            if snapshot?["title"] == "下线扫描", snapshot?["hasVin"] == "1" {
+                baseline = snapshot?["signature"] ?? ""
+                self.startOfflineTransferWatch(value: value,
+                                               scanToken: scanToken,
+                                               baseline: baseline ?? "")
+            }
+            self.performFillScannedValue(value, scanToken: scanToken,
+                                         offlineBaseline: baseline)
+        }
+    }
+
+    /// 下线扫描页快照：标题判定、是否有 VIN 输入框、成功信息签名，
+    /// 以及成功信息里是否含本次扫码后 6 位。
+    private func fetchOfflineScanSnapshot(
+        value: String,
+        completion: @escaping ([String: String]?) -> Void
+    ) {
         guard let data = try? JSONSerialization.data(withJSONObject: [value]),
               let json = String(data: data, encoding: .utf8) else {
+            completion(nil)
+            return
+        }
+        let js = """
+        (function(){
+          var value = (\(json)[0] || '').toUpperCase();
+          function norm(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
+          function visible(el){
+            if (!el || !el.getBoundingClientRect) return false;
+            var r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            var st = getComputedStyle(el);
+            return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+          }
+          var hasVin = false;
+          var inputs = document.querySelectorAll('input, textarea');
+          for (var i = 0; i < inputs.length; i++) {
+            var ph = (inputs[i].getAttribute('placeholder') || '').toUpperCase();
+            if (ph.indexOf('VIN') >= 0 && visible(inputs[i])) { hasVin = true; break; }
+          }
+          var title = '';
+          var sels = ['.van-nav-bar__title', '[class*="nav-bar__title"]',
+                      '[class*="navbar__title"]', '[class*="navBar__title"]',
+                      '[class*="nav-title"]', '[class*="page-title"]',
+                      '[class*="header-title"]', 'header h1', 'header h2',
+                      '.van-nav-bar .van-ellipsis'];
+          for (var s = 0; s < sels.length && !title; s++) {
+            var els = [];
+            try { els = document.querySelectorAll(sels[s]); } catch(e) {}
+            for (var j = 0; j < els.length; j++) {
+              if (visible(els[j]) &&
+                  norm(els[j].innerText || els[j].textContent || '') === '下线扫描') {
+                title = '下线扫描';
+                break;
+              }
+            }
+          }
+          if (!title) {
+            var topLimit = (window.innerHeight || 0) * 0.18;
+            var all = document.querySelectorAll(
+              'div, span, p, h1, h2, h3, header, nav, section, a');
+            for (var k = 0; k < all.length; k++) {
+              var el = all[k];
+              if (norm(el.innerText || el.textContent || '') !== '下线扫描') continue;
+              if (!visible(el)) continue;
+              var r = el.getBoundingClientRect();
+              if (r.top < 0 || r.top > topLimit) continue;
+              var size = parseFloat(getComputedStyle(el).fontSize) || 0;
+              if (size >= (hasVin ? 14 : 18)) { title = '下线扫描'; break; }
+            }
+          }
+          var lines = ((document.body && document.body.innerText) || '')
+            .split(/\\r?\\n/)
+            .map(function(line){ return line.trim(); })
+            .filter(function(line){ return !!line; });
+          var relevant = [];
+          for (var n = 0; n < lines.length; n++) {
+            if (lines[n].indexOf('扫描成功') >= 0) {
+              relevant.push(lines.slice(n, n + 8).join('|'));
+            }
+          }
+          var successText = relevant.join('||');
+          var hash = 0;
+          for (var c = 0; c < successText.length; c++) {
+            hash = ((hash << 5) - hash + successText.charCodeAt(c)) | 0;
+          }
+          return {
+            title: title,
+            hasVin: hasVin ? '1' : '0',
+            hasSuccess: relevant.length ? '1' : '0',
+            hasValue: (value && successText.toUpperCase().indexOf(value) >= 0) ? '1' : '0',
+            signature: relevant.length ? (String(hash) + ':' + successText.length) : ''
+          };
+        })()
+        """
+        webView.evaluateJavaScript(js) { result, _ in
+            DispatchQueue.main.async {
+                completion(result as? [String: String])
+            }
+        }
+    }
+
+    private func offlineScanSnapshot(value: String) async -> [String: String]? {
+        await withCheckedContinuation { continuation in
+            fetchOfflineScanSnapshot(value: value) { snapshot in
+                continuation.resume(returning: snapshot)
+            }
+        }
+    }
+
+    /// 本次扫码填入后监听下线扫描成功信息：签名与填入前不同、且含
+    /// 本次后 6 位时，延迟约 1.5 秒自动进下线驳运（优先已记路由，
+    /// 否则快捷点击逻辑）。等填入/点确认流程结束后再跳，避免确认
+    /// 轮询误点下线驳运页的按钮。失败或无成功信息不跳。
+    private func startOfflineTransferWatch(value: String, scanToken: Int,
+                                           baseline: String) {
+        offlineTransferWatchTask?.cancel()
+        offlineTransferWatchTask = Task { @MainActor [weak self] in
+            for _ in 0..<60 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if Task.isCancelled { return }
+                guard let self,
+                      self.offlineScanToken == scanToken,
+                      self.offlineScanToTransferEnabled else { return }
+                let snapshot = await self.offlineScanSnapshot(value: value)
+                if Task.isCancelled { return }
+                guard self.offlineScanToken == scanToken,
+                      self.offlineScanToTransferEnabled,
+                      snapshot?["title"] == "下线扫描",
+                      snapshot?["hasSuccess"] == "1",
+                      let signature = snapshot?["signature"],
+                      !signature.isEmpty,
+                      signature != baseline,
+                      value.count < 6 || snapshot?["hasValue"] == "1" else {
+                    continue
+                }
+                // 等本次填入/自动点确认结束；填入失败时监听会被取消。
+                while self.offlineFillSucceededToken != scanToken {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    if Task.isCancelled { return }
+                    guard self.offlineScanToken == scanToken,
+                          self.offlineScanToTransferEnabled else { return }
+                }
+                if self.isQuickNavigating { continue }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if Task.isCancelled { return }
+                guard self.offlineScanToken == scanToken,
+                      self.offlineScanToTransferEnabled,
+                      !self.isQuickNavigating else { return }
+                self.offlineTransferWatchTask = nil
+                self.quickNavigate(parent: "下线管理", child: "下线驳运")
+                return
+            }
+        }
+    }
+
+    private func performFillScannedValue(_ value: String, scanToken: Int,
+                                         offlineBaseline: String?) {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let json = String(data: data, encoding: .utf8) else {
+            if offlineBaseline != nil, offlineScanToken == scanToken {
+                offlineTransferWatchTask?.cancel()
+                offlineTransferWatchTask = nil
+            }
             showToast("已复制 \(value)，长按输入框粘贴")
             return
         }
@@ -374,17 +570,30 @@ final class WebViewModel: NSObject, ObservableObject {
         """
         webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { [weak self] result in
             DispatchQueue.main.async {
+                guard let self else { return }
                 var code = ""
-                if case .success(let value) = result, let text = value as? String {
+                if case .success(let resultValue) = result,
+                   let text = resultValue as? String {
                     code = text
                 }
                 switch code {
                 case "confirmed":
-                    self?.showToast("已填入 \(value) 并点确认")
+                    if self.offlineScanToken == scanToken {
+                        self.offlineFillSucceededToken = scanToken
+                    }
+                    self.showToast("已填入 \(value) 并点确认")
                 case "filled":
-                    self?.showToast("已填入 \(value)")
+                    if self.offlineScanToken == scanToken {
+                        self.offlineFillSucceededToken = scanToken
+                    }
+                    self.showToast("已填入 \(value)")
                 default:
-                    self?.showToast("已复制 \(value)，点输入框长按粘贴")
+                    if offlineBaseline != nil,
+                       self.offlineScanToken == scanToken {
+                        self.offlineTransferWatchTask?.cancel()
+                        self.offlineTransferWatchTask = nil
+                    }
+                    self.showToast("已复制 \(value)，点输入框长按粘贴")
                 }
             }
         }
@@ -953,7 +1162,7 @@ final class WebViewModel: NSObject, ObservableObject {
     (function(){
       if (window.__vwmsRouteInstalled) return;
       window.__vwmsRouteInstalled = true;
-      var targets = ['入库扫描','入库检查',
+      var targets = ['入库扫描','入库检查','下线扫描',
                      '下线驳运','入库驳运','无计划移位（驳运）'];
       // 页面写法别名 → 规范名（无计划移位三种写法都记到同一快捷项）。
       var aliases = {'无计划移位(驳运)': '无计划移位（驳运）',
@@ -1756,6 +1965,7 @@ struct ContentView: View {
     private static let quickShortcuts: [(parent: String, child: String, icon: String)] = [
         ("入库管理", "入库扫描", "tray.and.arrow.down.fill"),
         ("入库管理", "入库检查", "checkmark.shield.fill"),
+        ("下线管理", "下线扫描", "barcode.viewfinder"),
         ("下线管理", "下线驳运", "arrow.2.squarepath"),
         ("入库管理", "入库驳运", "arrow.right.to.line.compact"),
         ("库内管理", "无计划移位（驳运）", "arrow.3.trianglepath")
@@ -1818,8 +2028,9 @@ struct ContentView: View {
                     Toggle("自动登录", isOn: $model.autoLoginEnabled)
                         .disabled(!model.autoFillEnabled)
                     Toggle("点 VIN 框扫码", isOn: $model.vinTapScanEnabled)
+                    Toggle("下线扫描后进驳运", isOn: $model.offlineScanToTransferEnabled)
                 } footer: {
-                    Text("打开软件到登录页自动填入并点登录；有验证码时只填账号密码，输完验证码自己点登录。点 VIN 输入框自动打开扫码，扫到填后 6 位并自动点确认；扫码取消后下一次点框可手动输入。")
+                    Text("打开软件到登录页自动填入并点登录；有验证码时只填账号密码，输完验证码自己点登录。点 VIN 输入框自动打开扫码，扫到填后 6 位并自动点确认；扫码取消后下一次点框可手动输入。下线扫描出现新的扫描成功信息后，自动进入下线驳运。")
                 }
                 if model.savedUsername != nil {
                     Section {
