@@ -1099,7 +1099,7 @@ final class WebViewModel: NSObject, ObservableObject {
           // 或它所在行容器（VIN 标签/扫码图标区域）都触发：
           // 向上找高度不超过约 100px、内含 VIN 输入框的祖先行，
           // 避免点页面其它区域误触发。
-          function findVinInput(target){
+          function findVinInput(target, x, y){
             if (isVinInput(target)) return target;
             var cur = target;
             for (var depth = 0; depth < 5 && cur && cur.querySelectorAll; depth++) {
@@ -1112,11 +1112,39 @@ final class WebViewModel: NSObject, ObservableObject {
               }
               cur = cur.parentElement;
             }
+            // 网页原扫码图标（VIN 框右侧）：图标可能不在同一行容器内，
+            // 按「图标特征 + 与 VIN 输入框同一水平带」判定，拦截其点击
+            // （capture 阶段 preventDefault+stopPropagation，网页慢扫码
+            // 打不开），改开原生扫码页。
+            var iconish = false;
+            cur = target;
+            for (var d2 = 0; d2 < 4 && cur; d2++) {
+              var hint = (((cur.className || '') + '') + ' ' + (cur.id || '') + ' '
+                + (cur.getAttribute && (cur.getAttribute('aria-label') || '')) + ' '
+                + (cur.getAttribute && (cur.getAttribute('title') || ''))).toLowerCase();
+              if (hint.indexOf('scan') >= 0 || hint.indexOf('qrcode') >= 0
+                  || hint.indexOf('qr-code') >= 0 || hint.indexOf('camera') >= 0
+                  || hint.indexOf('扫码') >= 0 || hint.indexOf('扫描') >= 0) {
+                iconish = true;
+                break;
+              }
+              cur = cur.parentElement;
+            }
+            var allInputs = document.querySelectorAll('input, textarea');
+            for (var j = 0; j < allInputs.length; j++) {
+              if (!isVinInput(allInputs[j])) continue;
+              var ir = allInputs[j].getBoundingClientRect();
+              var sameBand = (typeof y === 'number')
+                && y >= ir.top - 30 && y <= ir.bottom + 30;
+              var rightSide = (typeof x === 'number') && x >= ir.left;
+              if (sameBand && (iconish || rightSide)) return allInputs[j];
+              if (iconish && sameBand) return allInputs[j];
+            }
             return null;
           }
           function handle(target, e){
             if (!window.__vwmsVinTapScanEnabled) return false;
-            var el = findVinInput(target);
+            var el = findVinInput(target, e && e.clientX, e && e.clientY);
             if (!el) return false;
             var now = Date.now();
             if (now < allowUntil) return false;
@@ -1134,7 +1162,7 @@ final class WebViewModel: NSObject, ObservableObject {
             } catch(err) { clearAwaiting(); }
             return true;
           }
-          ['pointerdown', 'touchstart', 'click'].forEach(function(type){
+          ['pointerdown', 'touchstart', 'click', 'touchend', 'mouseup'].forEach(function(type){
             document.addEventListener(type, function(e){
               lastPointerAt = Date.now();
               handle(e.target, e);
