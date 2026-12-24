@@ -265,21 +265,38 @@ final class WebViewModel: NSObject, ObservableObject {
             performFillScannedValue(value, scanToken: scanToken, offlineBaseline: nil)
             return
         }
-        // 填入前先记下下线扫描页已有的成功信息签名。之后只有签名变化
-        // （本次扫码新出现的成功信息）才自动进下线驳运，进页面时看到的
-        // 旧成功记录不会误跳。
-        fetchOfflineScanSnapshot(value: value) { [weak self] snapshot in
-            guard let self, self.offlineScanToken == scanToken else { return }
-            var baseline: String?
-            if snapshot?["title"] == "下线扫描", snapshot?["hasVin"] == "1" {
-                baseline = snapshot?["signature"] ?? ""
-                self.startOfflineTransferWatch(value: value,
-                                               scanToken: scanToken,
-                                               baseline: baseline ?? "")
+        // 填入前先记下扫描页已有的成功信息签名。之后只有签名变化
+        // （本次扫码新出现的成功信息）才自动进对应驳运，进页面时看到的
+        // 旧成功记录不会误跳。下线扫描→下线驳运、入库扫描→入库驳运。
+        let flows: [(scan: String, parent: String, transfer: String)] = [
+            ("下线扫描", "下线管理", "下线驳运"),
+            ("入库扫描", "入库管理", "入库驳运")
+        ]
+        func tryFlow(_ index: Int) {
+            guard index < flows.count else {
+                performFillScannedValue(value, scanToken: scanToken,
+                                        offlineBaseline: nil)
+                return
             }
-            self.performFillScannedValue(value, scanToken: scanToken,
-                                         offlineBaseline: baseline)
+            let flow = flows[index]
+            fetchOfflineScanSnapshot(value: value, targetTitle: flow.scan) { [weak self] snapshot in
+                guard let self, self.offlineScanToken == scanToken else { return }
+                if snapshot?["title"] == flow.scan, snapshot?["hasVin"] == "1" {
+                    let baseline = snapshot?["signature"] ?? ""
+                    self.startOfflineTransferWatch(value: value,
+                                                   scanToken: scanToken,
+                                                   baseline: baseline,
+                                                   scanTitle: flow.scan,
+                                                   parent: flow.parent,
+                                                   transferTitle: flow.transfer)
+                    self.performFillScannedValue(value, scanToken: scanToken,
+                                                 offlineBaseline: baseline)
+                } else {
+                    tryFlow(index + 1)
+                }
+            }
         }
+        tryFlow(0)
     }
 
     /// 下线扫描页快照：标题判定、是否有 VIN 输入框、成功信息签名，
@@ -389,20 +406,23 @@ final class WebViewModel: NSObject, ObservableObject {
     /// 否则快捷点击逻辑）。等填入/点确认流程结束后再跳，避免确认
     /// 轮询误点下线驳运页的按钮。失败或无成功信息不跳。
     private func startOfflineTransferWatch(value: String, scanToken: Int,
-                                           baseline: String) {
+                                           baseline: String,
+                                           scanTitle: String = "下线扫描",
+                                           parent: String = "下线管理",
+                                           transferTitle: String = "下线驳运") {
         offlineTransferWatchTask?.cancel()
         offlineTransferWatchTask = Task { @MainActor [weak self] in
-            for _ in 0..<60 {
-                try? await Task.sleep(nanoseconds: 500_000_000)
+            for _ in 0..<100 {
+                try? await Task.sleep(nanoseconds: 300_000_000)
                 if Task.isCancelled { return }
                 guard let self,
                       self.offlineScanToken == scanToken,
                       self.offlineScanToTransferEnabled else { return }
-                let snapshot = await self.offlineScanSnapshot(value: value)
+                let snapshot = await self.offlineScanSnapshot(value: value, targetTitle: scanTitle)
                 if Task.isCancelled { return }
                 guard self.offlineScanToken == scanToken,
                       self.offlineScanToTransferEnabled,
-                      snapshot?["title"] == "下线扫描",
+                      snapshot?["title"] == scanTitle,
                       snapshot?["hasSuccess"] == "1",
                       let signature = snapshot?["signature"],
                       !signature.isEmpty,
@@ -418,17 +438,18 @@ final class WebViewModel: NSObject, ObservableObject {
                           self.offlineScanToTransferEnabled else { return }
                 }
                 if self.isQuickNavigating { continue }
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                try? await Task.sleep(nanoseconds: 600_000_000)
                 if Task.isCancelled { return }
                 guard self.offlineScanToken == scanToken,
                       self.offlineScanToTransferEnabled,
                       !self.isQuickNavigating else { return }
                 self.offlineTransferWatchTask = nil
-                self.quickNavigate(parent: "下线管理", child: "下线驳运") { [weak self] _ in
+                self.quickNavigate(parent: parent, child: transferTitle) { [weak self] _ in
                     // 不只看快捷回调：路由跳转若整页刷新，回调可能失败，
                     // 填入前还会再确认当前确实是下线驳运页。
                     self?.fillOfflineTransferAfterNavigation(value: value,
-                                                             scanToken: scanToken)
+                                                             scanToken: scanToken,
+                                                             transferTitle: transferTitle)
                 }
                 return
             }
@@ -439,31 +460,32 @@ final class WebViewModel: NSObject, ObservableObject {
     /// 触发 input/change/Enter/blur 并自动点「确认」一次（复用扫码
     /// 填入逻辑，只点确认，不点提交/保存）。其它必填项不乱填，
     /// 填完停下并 toast 提示。开关关/新扫码后不再填。
-    private func fillOfflineTransferAfterNavigation(value: String, scanToken: Int) {
+    private func fillOfflineTransferAfterNavigation(value: String, scanToken: Int,
+                                                    transferTitle: String = "下线驳运") {
         Task { @MainActor [weak self] in
             for _ in 0..<20 {
                 guard let self,
                       self.offlineScanToken == scanToken,
                       self.offlineScanToTransferEnabled else { return }
                 let snapshot = await self.offlineScanSnapshot(
-                    value: value, targetTitle: "下线驳运")
+                    value: value, targetTitle: transferTitle)
                 if Task.isCancelled { return }
                 guard self.offlineScanToken == scanToken,
                       self.offlineScanToTransferEnabled else { return }
-                if snapshot?["title"] == "下线驳运",
+                if snapshot?["title"] == transferTitle,
                    snapshot?["hasVin"] == "1" {
                     self.performFillScannedValue(
                         value, scanToken: scanToken, offlineBaseline: nil,
-                        toastLabel: "已自动填入下线驳运")
+                        toastLabel: "已自动填入\(transferTitle)")
                     return
                 }
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                try? await Task.sleep(nanoseconds: 250_000_000)
                 if Task.isCancelled { return }
             }
             guard let self,
                   self.offlineScanToken == scanToken,
                   self.offlineScanToTransferEnabled else { return }
-            self.showToast("未找到下线驳运 VIN 输入框，请手动填入 \(value)")
+            self.showToast("未找到\(transferTitle) VIN 输入框，请手动填入 \(value)")
         }
     }
 
@@ -2432,7 +2454,7 @@ struct ContentView: View {
                     Toggle("自动登录", isOn: $model.autoLoginEnabled)
                         .disabled(!model.autoFillEnabled)
                     Toggle("点 VIN 框扫码", isOn: $model.vinTapScanEnabled)
-                    Toggle("下线扫描后进驳运", isOn: $model.offlineScanToTransferEnabled)
+                    Toggle("扫描后自动进驳运", isOn: $model.offlineScanToTransferEnabled)
                 } footer: {
                     Text("打开软件到登录页自动填入并点登录；有验证码时只填账号密码，输完验证码自己点登录。点 VIN 输入框自动打开扫码，扫到填后 6 位并自动点确认；扫码取消后下一次点框可手动输入。下线扫描出现新的扫描成功信息后，自动进入下线驳运并填入后 6 位、自动点确认。")
                 }
