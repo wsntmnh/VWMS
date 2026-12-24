@@ -96,7 +96,7 @@ final class WebViewModel: NSObject, ObservableObject {
     @Published var rememberedRoutes: [String: String] =
         UserDefaults.standard.dictionary(forKey: "vwms.quick.routes") as? [String: String] ?? [:]
     static let quickRouteTargets: Set<String> = [
-        "入库扫描", "出库扫描", "库存查询", "下线扫描", "入库检查", "出库PDI检查",
+        "入库扫描", "入库检查", "出库PDI检查",
         "下线驳运", "入库驳运", "无计划移位（驳运）"
     ]
     /// 子项别名：页面写法可能与快捷名不一致时兼容匹配（规范名 → 页面可能写法）。
@@ -767,7 +767,7 @@ final class WebViewModel: NSObject, ObservableObject {
     (function(){
       if (window.__vwmsRouteInstalled) return;
       window.__vwmsRouteInstalled = true;
-      var targets = ['入库扫描','出库扫描','库存查询','下线扫描','入库检查','出库PDI检查',
+      var targets = ['入库扫描','入库检查','出库PDI检查',
                      '下线驳运','入库驳运','无计划移位（驳运）'];
       // 页面写法别名 → 规范名（无计划移位三种写法都记到同一快捷项）。
       var aliases = {'无计划移位(驳运)': '无计划移位（驳运）',
@@ -1559,9 +1559,6 @@ struct ContentView: View {
     /// 常用直达：一级模块 → 二级子项（按 Ws 截图的菜单结构）。
     private static let quickShortcuts: [(parent: String, child: String, icon: String)] = [
         ("入库管理", "入库扫描", "tray.and.arrow.down.fill"),
-        ("出库管理", "出库扫描", "tray.and.arrow.up.fill"),
-        ("库存管理", "库存查询", "magnifyingglass"),
-        ("下线管理", "下线扫描", "barcode.viewfinder"),
         ("入库管理", "入库检查", "checkmark.shield.fill"),
         ("出库管理", "出库PDI检查", "checklist"),
         ("下线管理", "下线驳运", "arrow.2.squarepath"),
@@ -1593,7 +1590,7 @@ struct ContentView: View {
                         .disabled(model.isQuickNavigating)
                     }
                 } footer: {
-                    Text("首次手动进一次目标页，之后快捷可从首页直达（带勾的已记住，已记住 \(model.rememberedRoutes.count) 个）。提交确认仍由你自己点。")
+                    Text("首次手动进一次目标页，之后快捷可从首页直达（带勾的已记住，已记住 \(Self.quickShortcuts.filter { model.rememberedRoutes[$0.child] != nil }.count) 个）。提交确认仍由你自己点。")
                 }
             }
             .navigationTitle("快捷")
