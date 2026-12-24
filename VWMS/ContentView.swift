@@ -162,9 +162,11 @@ final class WebViewModel: NSObject, ObservableObject {
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
-    /// 把扫码结果填入网页输入框：优先扫码前聚焦的，其次当前聚焦的，
-    /// 再找第一个可见文本输入框。只填值、触发 input/change，
-    /// 绝不自动点提交/确认，入库出库由用户自己确认。
+    /// 把扫码结果填入网页输入框：优先 placeholder 含 VIN 的输入框
+    /// （操作页形态：VIN 标签 +「请输入VIN」输入框 + 扫码图标），
+    /// 其次扫码前聚焦的、当前聚焦的，再找第一个可见文本输入框。
+    /// 填入后触发 input/change、Enter 按键、blur，促使页面自动查询加载；
+    /// 绝不自动点提交/确认按钮，入库出库由用户自己确认。
     func fillScannedValue(_ value: String) {
         UIPasteboard.general.string = value
         guard let data = try? JSONSerialization.data(withJSONObject: [value]),
@@ -203,6 +205,14 @@ final class WebViewModel: NSObject, ObservableObject {
           }
           var allDocs = docs(document, []);
           var target = null;
+          // 优先 placeholder 含 VIN 的输入框（操作页的 VIN 输入框）。
+          for (var d0 = 0; d0 < allDocs.length && !target; d0++) {
+            var vinList = allDocs[d0].querySelectorAll('input, textarea');
+            for (var vi = 0; vi < vinList.length; vi++) {
+              var ph = (vinList[vi].getAttribute('placeholder') || '').toUpperCase();
+              if (ph.indexOf('VIN') >= 0 && usable(vinList[vi])) { target = vinList[vi]; break; }
+            }
+          }
           for (var d = 0; d < allDocs.length && !target; d++) {
             var marked = allDocs[d].querySelector('[data-vwms-target]');
             if (usable(marked)) target = marked;
@@ -232,6 +242,23 @@ final class WebViewModel: NSObject, ObservableObject {
           }
           target.dispatchEvent(new Event('input', {bubbles: true}));
           target.dispatchEvent(new Event('change', {bubbles: true}));
+          // 模拟回车 + 失焦，促使页面按 VIN 自动查询加载结果。
+          // 只发按键事件，不点任何提交/确认按钮。
+          var win = target.ownerDocument.defaultView || window;
+          ['keydown', 'keypress', 'keyup'].forEach(function(type){
+            var ev;
+            try {
+              ev = new win.KeyboardEvent(type, {key: 'Enter', code: 'Enter', bubbles: true, cancelable: true});
+            } catch(e) {
+              ev = target.ownerDocument.createEvent('Event');
+              ev.initEvent(type, true, true);
+              ev.key = 'Enter';
+            }
+            try { Object.defineProperty(ev, 'keyCode', {value: 13}); } catch(e) {}
+            try { Object.defineProperty(ev, 'which', {value: 13}); } catch(e) {}
+            target.dispatchEvent(ev);
+          });
+          target.blur();
           target.removeAttribute('data-vwms-target');
           return 'filled';
         })()
@@ -247,6 +274,107 @@ final class WebViewModel: NSObject, ObservableObject {
         }
     }
 
+
+    // MARK: 快捷直达
+
+    @Published var isQuickNavigating = false
+
+    /// 快捷直达：按文字精确匹配点击一级模块，轮询等待二级子项出现后点击。
+    /// 已在二级页时直接点子项；一级模块找不到时先点「首页」再试；
+    /// 找不到时提示手动点。只点菜单入口，不点任何提交/确认按钮。
+    func quickNavigate(parent: String, child: String) {
+        guard !isQuickNavigating else { return }
+        isQuickNavigating = true
+        showToast("正在打开\(child)…")
+        let body = """
+        function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+        function docs(root, out){
+          out.push(root);
+          try {
+            var frames = root.querySelectorAll('iframe');
+            for (var i = 0; i < frames.length; i++) {
+              try { if (frames[i].contentDocument) docs(frames[i].contentDocument, out); } catch(e) {}
+            }
+          } catch(e) {}
+          return out;
+        }
+        function visible(el){
+          var r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          var s = el.ownerDocument.defaultView.getComputedStyle(el);
+          return s.display !== 'none' && s.visibility !== 'hidden';
+        }
+        function findExact(text){
+          var all = docs(document, []);
+          var best = null, bestArea = 0;
+          for (var d = 0; d < all.length; d++) {
+            var els = all[d].querySelectorAll('a, button, div, span, li, p, td');
+            for (var i = 0; i < els.length; i++) {
+              var el = els[i];
+              var t = ((el.innerText || el.textContent || '') + '').trim();
+              if (t !== text) continue;
+              if (!visible(el)) continue;
+              var r = el.getBoundingClientRect();
+              var area = r.width * r.height;
+              // 取面积最小的精确匹配元素（卡片里的文字），点击会冒泡到卡片。
+              if (!best || area < bestArea) { best = el; bestArea = area; }
+            }
+          }
+          return best;
+        }
+        function tap(el){
+          try { el.scrollIntoView({block: 'center'}); } catch(e) {}
+          el.click();
+        }
+        async function waitFor(text, timeoutMs){
+          var waited = 0;
+          while (waited <= timeoutMs) {
+            var el = findExact(text);
+            if (el) return el;
+            await sleep(200);
+            waited += 200;
+          }
+          return null;
+        }
+        // 已在二级页（子项直接可见）或已在该操作页：直接点子项。
+        var childEl = findExact(child);
+        if (childEl) { tap(childEl); return 'ok'; }
+        var parentEl = findExact(parent);
+        if (!parentEl) {
+          // 不在首页也不在目标二级页：先点底部「首页」再找一级模块。
+          var homeEl = findExact('首页');
+          if (homeEl) {
+            tap(homeEl);
+            parentEl = await waitFor(parent, 3000);
+          }
+        }
+        if (!parentEl) return 'noparent';
+        tap(parentEl);
+        var target = await waitFor(child, 5000);
+        if (!target) return 'nochild';
+        tap(target);
+        return 'ok';
+        """
+        webView.callAsyncJavaScript(body,
+                                    arguments: ["parent": parent, "child": child],
+                                    in: nil,
+                                    in: .page) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isQuickNavigating = false
+                switch result {
+                case .success(let value):
+                    if (value as? String) == "ok" {
+                        self.showToast("已打开\(child)")
+                    } else {
+                        self.showToast("没找到\(child)入口，请手动点")
+                    }
+                case .failure:
+                    self.showToast("没找到\(child)入口，请手动点")
+                }
+            }
+        }
+    }
 
     // MARK: 账号密码自动记录与填充
 
@@ -840,6 +968,7 @@ struct ContentView: View {
     @StateObject private var model = WebViewModel()
     @State private var showingScanner = false
     @State private var showingAccount = false
+    @State private var showingQuick = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -886,6 +1015,9 @@ struct ContentView: View {
         .sheet(isPresented: $showingAccount) {
             accountSheet
         }
+        .sheet(isPresented: $showingQuick) {
+            quickSheet
+        }
         .alert("保存账号密码到本机？",
                isPresented: Binding(
                    get: { model.pendingSaveCredential != nil },
@@ -917,6 +1049,47 @@ struct ContentView: View {
         }
     }
 
+
+    /// 常用直达：一级模块 → 二级子项（按 Ws 截图的菜单结构）。
+    private static let quickShortcuts: [(parent: String, child: String, icon: String)] = [
+        ("入库管理", "入库扫描", "tray.and.arrow.down.fill"),
+        ("出库管理", "出库扫描", "tray.and.arrow.up.fill"),
+        ("库存管理", "库存查询", "magnifyingglass"),
+        ("下线管理", "下线扫描", "barcode.viewfinder"),
+        ("入库管理", "入库检查", "checkmark.shield.fill"),
+        ("出库管理", "出库PDI检查", "checklist")
+    ]
+
+    private var quickSheet: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(Self.quickShortcuts, id: \.child) { item in
+                        Button {
+                            showingQuick = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                model.quickNavigate(parent: item.parent, child: item.child)
+                            }
+                        } label: {
+                            Label(item.child, systemImage: item.icon)
+                                .font(.body.weight(.medium))
+                        }
+                        .disabled(model.isQuickNavigating)
+                    }
+                } footer: {
+                    Text("自动点进对应页面；找不到入口时会提示手动点。提交确认仍由你自己点。")
+                }
+            }
+            .navigationTitle("快捷")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showingQuick = false }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
 
     private var accountSheet: some View {
         NavigationStack {
@@ -976,16 +1149,27 @@ struct ContentView: View {
 
             Text("上汽仓储")
                 .font(.headline)
-                .padding(.leading, 4)
+                .lineLimit(1)
+                .padding(.leading, 2)
 
             Spacer()
+
+            Button {
+                showingQuick = true
+            } label: {
+                Label("快捷", systemImage: "bolt.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .frame(height: 36)
+            }
+            .disabled(model.isQuickNavigating)
 
             Button {
                 showingAccount = true
             } label: {
                 Label("账号", systemImage: "person.crop.circle")
                     .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 6)
                     .frame(height: 36)
             }
 
@@ -994,7 +1178,7 @@ struct ContentView: View {
             } label: {
                 Label("扫码", systemImage: "barcode.viewfinder")
                     .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 6)
                     .frame(height: 36)
             }
         }
