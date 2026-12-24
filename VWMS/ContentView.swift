@@ -1857,8 +1857,10 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
     private var device: AVCaptureDevice?
     private var delivered = false
     /// OCR 兜底：玻璃后标签反光/倾斜时条码读不出，识别画面中
-    /// 17 位 VIN 文本。节流约 0.5 秒一帧；校验位通过立即返回，
-    /// 校验不过的候选要连续两帧一致才返回，防误读。
+    /// 17 位 VIN 文本。节流约 0.5 秒一帧。准确性把关（Ws 强调
+    /// 不能有错）：必须校验位通过且连续两帧识别一致才接受，
+    /// 单帧/校验不过一律不填入、继续扫，宁可多扫不能填错车。
+    /// 条码/二维码识别优先（硬件解码先到先返回）。
     private let ocrQueue = DispatchQueue(label: "vwms.scanner.ocr")
     private var lastOCRAt = Date.distantPast
     private var lastOCRCandidate: String?
@@ -2106,18 +2108,19 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
                 candidates.append(contentsOf: Self.vinCandidates(in: candidate.string))
             }
         }
-        guard !candidates.isEmpty else { return }
-        // 校验位通过的优先，立即返回。
-        if let valid = candidates.first(where: Self.vinCheckDigitValid) {
+        // 只保留校验位通过的候选；校验不过的直接丢弃、继续扫。
+        let validCandidates = candidates.filter(Self.vinCheckDigitValid)
+        guard let valid = validCandidates.first else {
+            lastOCRCandidate = nil
+            return
+        }
+        // 连续两帧识别一致才接受：单帧即使校验通过也不填入，
+        // 填后 6 位前再核对一次校验位。
+        if valid == lastOCRCandidate, Self.vinCheckDigitValid(valid), valid.count == 17 {
             deliver(valid)
             return
         }
-        // 校验不过：同一候选连续两帧一致才返回，防单帧误读。
-        if let repeated = candidates.first(where: { $0 == lastOCRCandidate }) {
-            deliver(repeated)
-            return
-        }
-        lastOCRCandidate = candidates.first
+        lastOCRCandidate = valid
     }
 
     /// 从 OCR 文本里提取 17 位 VIN 候选（[A-HJ-NPR-Z0-9]{17}，
