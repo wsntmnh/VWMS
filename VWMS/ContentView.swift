@@ -402,7 +402,7 @@ final class WebViewModel: NSObject, ObservableObject {
     }
 
     /// 本次扫码填入后监听下线扫描成功信息：签名与填入前不同、且含
-    /// 本次后 6 位时，延迟约 1.5 秒自动进下线驳运（优先已记路由，
+    /// 本次后 6 位时，检测到立即自动进下线驳运（优先已记路由，
     /// 否则快捷点击逻辑）。等填入/点确认流程结束后再跳，避免确认
     /// 轮询误点下线驳运页的按钮。失败或无成功信息不跳。
     private func startOfflineTransferWatch(value: String, scanToken: Int,
@@ -412,8 +412,8 @@ final class WebViewModel: NSObject, ObservableObject {
                                            transferTitle: String = "下线驳运") {
         offlineTransferWatchTask?.cancel()
         offlineTransferWatchTask = Task { @MainActor [weak self] in
-            for _ in 0..<100 {
-                try? await Task.sleep(nanoseconds: 300_000_000)
+            for attempt in 0..<300 {
+                if attempt > 0 { try? await Task.sleep(nanoseconds: 100_000_000) }
                 if Task.isCancelled { return }
                 guard let self,
                       self.offlineScanToken == scanToken,
@@ -432,13 +432,13 @@ final class WebViewModel: NSObject, ObservableObject {
                 }
                 // 等本次填入/自动点确认结束；填入失败时监听会被取消。
                 while self.offlineFillSucceededToken != scanToken {
-                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    try? await Task.sleep(nanoseconds: 50_000_000)
                     if Task.isCancelled { return }
                     guard self.offlineScanToken == scanToken,
                           self.offlineScanToTransferEnabled else { return }
                 }
                 if self.isQuickNavigating { continue }
-                try? await Task.sleep(nanoseconds: 600_000_000)
+                try? await Task.sleep(nanoseconds: 100_000_000)
                 if Task.isCancelled { return }
                 guard self.offlineScanToken == scanToken,
                       self.offlineScanToTransferEnabled,
@@ -463,7 +463,7 @@ final class WebViewModel: NSObject, ObservableObject {
     private func fillOfflineTransferAfterNavigation(value: String, scanToken: Int,
                                                     transferTitle: String = "下线驳运") {
         Task { @MainActor [weak self] in
-            for _ in 0..<20 {
+            for _ in 0..<80 {
                 guard let self,
                       self.offlineScanToken == scanToken,
                       self.offlineScanToTransferEnabled else { return }
@@ -479,7 +479,7 @@ final class WebViewModel: NSObject, ObservableObject {
                         toastLabel: "已自动填入\(transferTitle)")
                     return
                 }
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                try? await Task.sleep(nanoseconds: 60_000_000)
                 if Task.isCancelled { return }
             }
             guard let self,
@@ -645,8 +645,8 @@ final class WebViewModel: NSObject, ObservableObject {
           while (waited <= 3000) {
             var btn = confirmButton();
             if (btn) { tapEl(btn); return 'confirmed'; }
-            await sleep(250);
-            waited += 250;
+            await sleep(60);
+            waited += 60;
           }
           return 'filled';
         """
@@ -851,8 +851,8 @@ final class WebViewModel: NSObject, ObservableObject {
             if (check()) return true;
             var waited = 0;
             while (waited < 400) {
-              await sleep(80);
-              waited += 80;
+              await sleep(40);
+              waited += 40;
               if (check()) return true;
             }
           }
@@ -863,8 +863,8 @@ final class WebViewModel: NSObject, ObservableObject {
           while (waited <= timeoutMs) {
             var el = findText(text);
             if (el) return el;
-            await sleep(80);
-            waited += 80;
+            await sleep(40);
+            waited += 40;
           }
           return null;
         }
@@ -882,8 +882,8 @@ final class WebViewModel: NSObject, ObservableObject {
           while (waited <= timeoutMs) {
             var el = findChild();
             if (el) return el;
-            await sleep(80);
-            waited += 80;
+            await sleep(40);
+            waited += 40;
           }
           return null;
         }
@@ -918,8 +918,8 @@ final class WebViewModel: NSObject, ObservableObject {
             history.back();
             var waited = 0;
             while (waited <= 1000) {
-              await sleep(80);
-              waited += 80;
+              await sleep(40);
+              waited += 40;
               if (pageMark() !== beforeH) return true;
             }
           } catch(e) {}
@@ -985,11 +985,11 @@ final class WebViewModel: NSObject, ObservableObject {
           if (arrived()) return 'ok';
           // hash 跳转通常几百毫秒内到达；等不到再落回模拟点击，
           // 不再干等满 3 秒（hash 已相同说明路由没变，更应早落回）。
-          var routeTimeout = hashOnly ? 1200 : 2500;
+          var routeTimeout = hashOnly ? 800 : 2000;
           var routeWaited = 0;
           while (routeWaited < routeTimeout) {
-            await sleep(80);
-            routeWaited += 80;
+            await sleep(40);
+            routeWaited += 40;
             if (arrived()) return 'ok';
           }
         }
@@ -1040,7 +1040,7 @@ final class WebViewModel: NSObject, ObservableObject {
           backs++;
           var wentBack = await goBack();
           if (!wentBack && backs >= 2) break;
-          await sleep(150);
+          await sleep(60);
         }
         return enteredParent ? 'child-notfound' : 'parent-notfound';
         """
