@@ -96,7 +96,12 @@ final class WebViewModel: NSObject, ObservableObject {
     @Published var rememberedRoutes: [String: String] =
         UserDefaults.standard.dictionary(forKey: "vwms.quick.routes") as? [String: String] ?? [:]
     static let quickRouteTargets: Set<String> = [
-        "入库扫描", "出库扫描", "库存查询", "下线扫描", "入库检查", "出库PDI检查"
+        "入库扫描", "出库扫描", "库存查询", "下线扫描", "入库检查", "出库PDI检查",
+        "下线驳运", "入库驳运", "无计划移位（驳运）"
+    ]
+    /// 子项别名：页面写法可能与快捷名不一致时兼容匹配（规范名 → 页面可能写法）。
+    static let quickChildAliases: [String: [String]] = [
+        "无计划移位（驳运）": ["无计划移位（驳运）", "无计划移位(驳运)", "无计划移位"]
     ]
     private var declinedFingerprints: Set<String> = []
     /// 自动登录防循环：上次自动点击登录的时间与在途标记。
@@ -484,6 +489,31 @@ final class WebViewModel: NSObject, ObservableObject {
           }
           return null;
         }
+        // 子项别名兼容（如无计划移位（驳运）/无计划移位(驳运)/无计划移位）。
+        var childNames = ((childAliases || child) + '').split('|');
+        function findChild(){
+          for (var i = 0; i < childNames.length; i++) {
+            var el = findText(childNames[i]);
+            if (el) return el;
+          }
+          return null;
+        }
+        async function waitForChild(timeoutMs){
+          var waited = 0;
+          while (waited <= timeoutMs) {
+            var el = findChild();
+            if (el) return el;
+            await sleep(200);
+            waited += 200;
+          }
+          return null;
+        }
+        function isChildTitle(t){
+          for (var i = 0; i < childNames.length; i++) {
+            if (t === norm(childNames[i])) return true;
+          }
+          return false;
+        }
         // 返回上一级：先真实点击页面左上返回元素，找不到用 history.back()。
         async function goBack(){
           var sels = ['.van-nav-bar__left', '.van-icon-arrow-left',
@@ -517,7 +547,7 @@ final class WebViewModel: NSObject, ObservableObject {
           return false;
         }
         function navTitle(){
-          if (norm(document.title || '') === norm(child)) return norm(child);
+          if (isChildTitle(norm(document.title || ''))) return norm(child);
           var sels = ['.van-nav-bar__title', '[class*="nav-bar__title"]',
                       '[class*="navbar__title"]', '[class*="navBar__title"]',
                       '[class*="nav-title"]', '[class*="page-title"]',
@@ -529,7 +559,7 @@ final class WebViewModel: NSObject, ObservableObject {
               try { els = all[d].querySelectorAll(sels[s]); } catch(e) {}
               for (var i = 0; i < els.length; i++) {
                 if (visible(els[i]) &&
-                    norm(els[i].innerText || els[i].textContent || '') === norm(child)) {
+                    isChildTitle(norm(els[i].innerText || els[i].textContent || ''))) {
                   return norm(child);
                 }
               }
@@ -542,7 +572,7 @@ final class WebViewModel: NSObject, ObservableObject {
               'div, span, p, h1, h2, h3, header, nav, section, a');
             for (var j = 0; j < els2.length; j++) {
               var el = els2[j];
-              if (norm(el.innerText || el.textContent || '') !== norm(child)) continue;
+              if (!isChildTitle(norm(el.innerText || el.textContent || ''))) continue;
               if (!visible(el)) continue;
               var r = el.getBoundingClientRect();
               if (r.top < 0 || r.top > topLimit) continue;
@@ -554,7 +584,7 @@ final class WebViewModel: NSObject, ObservableObject {
           return '';
         }
         function arrived(){
-          return navTitle() === norm(child) || (hasVinInput() && !!findText(child));
+          return navTitle() === norm(child) || (hasVinInput() && !!findChild());
         }
         // 路由记忆直达：已记住目标页 URL 时直接跳，轮询确认到达；
         // 跳不过去（路由失效/被登录拦截）再落回下面的模拟点击。
@@ -578,9 +608,9 @@ final class WebViewModel: NSObject, ObservableObject {
         var enteredParent = false;
         while (Date.now() < deadline) {
           // 已在操作页（有 VIN 输入框且子项文字是标题）：直接算到达。
-          if (hasVinInput() && findText(child) && !findText(parent)) return 'ok';
+          if (hasVinInput() && findChild() && !findText(parent)) return 'ok';
           // 已在二级页（子项直接可见）：真实点击子项，页面变化算成功。
-          var childEl = findText(child);
+          var childEl = findChild();
           // 二级页标题就是一级模块名，所以子项可见时优先点子项。
           if (childEl) {
             var beforeChild = pageMark();
@@ -604,11 +634,11 @@ final class WebViewModel: NSObject, ObservableObject {
           if (parentEl) {
             var beforeParent = pageMark();
             var parentOk = await tapChain(parentEl, function(){
-              return !!findText(child) || pageMark() !== beforeParent;
+              return !!findChild() || pageMark() !== beforeParent;
             });
             if (!parentOk) return 'parent-no-reaction';
             enteredParent = true;
-            var target = await waitFor(child, 2500);
+            var target = await waitForChild(2500);
             if (!target) return 'child-notfound';
             var beforeTarget = pageMark();
             var targetOk = await tapChain(target, function(){
@@ -626,6 +656,7 @@ final class WebViewModel: NSObject, ObservableObject {
         """
         webView.callAsyncJavaScript(body,
                                     arguments: ["parent": parent, "child": child,
+                                                "childAliases": (Self.quickChildAliases[child] ?? [child]).joined(separator: "|"),
                                                 "savedRoute": rememberedRoutes[child] ?? ""],
                                     in: nil,
                                     in: .page) { [weak self] result in
@@ -736,7 +767,12 @@ final class WebViewModel: NSObject, ObservableObject {
     (function(){
       if (window.__vwmsRouteInstalled) return;
       window.__vwmsRouteInstalled = true;
-      var targets = ['入库扫描','出库扫描','库存查询','下线扫描','入库检查','出库PDI检查'];
+      var targets = ['入库扫描','出库扫描','库存查询','下线扫描','入库检查','出库PDI检查',
+                     '下线驳运','入库驳运','无计划移位（驳运）'];
+      // 页面写法别名 → 规范名（无计划移位三种写法都记到同一快捷项）。
+      var aliases = {'无计划移位(驳运)': '无计划移位（驳运）',
+                     '无计划移位': '无计划移位（驳运）'};
+      function canon(t){ return aliases[t] || t; }
       function norm(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
       function visible(el){
         if (!el || !el.getBoundingClientRect) return false;
@@ -755,7 +791,7 @@ final class WebViewModel: NSObject, ObservableObject {
       }
       function detectTitle(){
         var dt = norm(document.title || '');
-        if (targets.indexOf(dt) >= 0) return dt;
+        if (targets.indexOf(canon(dt)) >= 0) return canon(dt);
         var sels = ['.van-nav-bar__title', '[class*="nav-bar__title"]',
                     '[class*="navbar__title"]', '[class*="navBar__title"]',
                     '[class*="nav-title"]', '[class*="page-title"]',
@@ -766,7 +802,7 @@ final class WebViewModel: NSObject, ObservableObject {
           try { els = document.querySelectorAll(sels[s]); } catch(e) {}
           for (var i = 0; i < els.length; i++) {
             if (!visible(els[i])) continue;
-            var t = norm(els[i].innerText || els[i].textContent || '');
+            var t = canon(norm(els[i].innerText || els[i].textContent || ''));
             if (targets.indexOf(t) >= 0) return t;
           }
         }
@@ -779,7 +815,7 @@ final class WebViewModel: NSObject, ObservableObject {
         var best = '', bestSize = 0;
         for (var j = 0; j < all.length; j++) {
           var el = all[j];
-          var text = norm(el.innerText || el.textContent || '');
+          var text = canon(norm(el.innerText || el.textContent || ''));
           if (targets.indexOf(text) < 0) continue;
           if (!visible(el)) continue;
           var r = el.getBoundingClientRect();
@@ -1527,7 +1563,10 @@ struct ContentView: View {
         ("库存管理", "库存查询", "magnifyingglass"),
         ("下线管理", "下线扫描", "barcode.viewfinder"),
         ("入库管理", "入库检查", "checkmark.shield.fill"),
-        ("出库管理", "出库PDI检查", "checklist")
+        ("出库管理", "出库PDI检查", "checklist"),
+        ("下线管理", "下线驳运", "arrow.2.squarepath"),
+        ("入库管理", "入库驳运", "arrow.right.to.line.compact"),
+        ("库内管理", "无计划移位（驳运）", "arrow.3.trianglepath")
     ]
 
     private var quickSheet: some View {
@@ -1565,7 +1604,7 @@ struct ContentView: View {
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
     }
 
     private var accountSheet: some View {
