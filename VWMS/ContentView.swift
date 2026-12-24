@@ -280,8 +280,9 @@ final class WebViewModel: NSObject, ObservableObject {
     @Published var isQuickNavigating = false
 
     /// 快捷直达：按文字精确匹配点击一级模块，轮询等待二级子项出现后点击。
-    /// 已在二级页时直接点子项；一级模块找不到时先点「首页」再试；
-    /// 找不到时提示手动点。只点菜单入口，不点任何提交/确认按钮。
+    /// 已在二级页时直接点子项；找不到时点「首页」或自动返回上一级
+    /// （最多 2 级）再重试；仍找不到提示手动点。只点菜单入口，
+    /// 不点任何提交/确认按钮。
     func quickNavigate(parent: String, child: String) {
         guard !isQuickNavigating else { return }
         isQuickNavigating = true
@@ -336,24 +337,75 @@ final class WebViewModel: NSObject, ObservableObject {
           }
           return null;
         }
-        // 已在二级页（子项直接可见）或已在该操作页：直接点子项。
-        var childEl = findExact(child);
-        if (childEl) { tap(childEl); return 'ok'; }
-        var parentEl = findExact(parent);
-        if (!parentEl) {
-          // 不在首页也不在目标二级页：先点底部「首页」再找一级模块。
-          var homeEl = findExact('首页');
-          if (homeEl) {
-            tap(homeEl);
-            parentEl = await waitFor(parent, 3000);
-          }
+        function pageMark(){
+          try { return location.href + '|' + ((document.body && document.body.innerText) || '').slice(0, 200); }
+          catch(e) { return ''; }
         }
-        if (!parentEl) return 'noparent';
-        tap(parentEl);
-        var target = await waitFor(child, 5000);
-        if (!target) return 'nochild';
-        tap(target);
-        return 'ok';
+        async function waitChange(before, timeoutMs){
+          var waited = 0;
+          while (waited <= timeoutMs) {
+            if (pageMark() !== before) return true;
+            if (findExact(child) || findExact(parent) || findExact('首页')) return true;
+            await sleep(200);
+            waited += 200;
+          }
+          return false;
+        }
+        // 返回上一级：先点页面左上返回元素，找不到用 history.back()。
+        function goBack(){
+          var sels = ['.van-nav-bar__left', '.van-icon-arrow-left',
+                      '[class*="nav-bar__left"]', '[class*="icon-arrow-left"]',
+                      '.van-nav-bar .van-icon'];
+          var all = docs(document, []);
+          for (var d = 0; d < all.length; d++) {
+            for (var s = 0; s < sels.length; s++) {
+              var els = [];
+              try { els = all[d].querySelectorAll(sels[s]); } catch(e) {}
+              for (var i = 0; i < els.length; i++) {
+                if (!visible(els[i])) continue;
+                var t = els[i];
+                try {
+                  var anc = t.closest('a, button, [role="button"], .van-nav-bar__left');
+                  if (anc && visible(anc)) t = anc;
+                } catch(e) {}
+                t.click();
+                return true;
+              }
+            }
+          }
+          try { history.back(); return true; } catch(e) { return false; }
+        }
+        // 找不到入口时自动返回上一级再重试，最多返回 2 级
+        //（操作页→二级页→首页），总时长约 8 秒。
+        var deadline = Date.now() + 8000;
+        var backs = 0;
+        while (Date.now() < deadline) {
+          // 已在二级页（子项直接可见）：直接点子项。
+          var childEl = findExact(child);
+          if (childEl) { tap(childEl); return 'ok'; }
+          var parentEl = findExact(parent);
+          if (!parentEl) {
+            // 首页底部有「首页」页签时先点它再找一级模块。
+            var homeEl = findExact('首页');
+            if (homeEl) {
+              var beforeHome = pageMark();
+              tap(homeEl);
+              await waitChange(beforeHome, 2000);
+              parentEl = await waitFor(parent, 2000);
+            }
+          }
+          if (parentEl) {
+            tap(parentEl);
+            var target = await waitFor(child, 3000);
+            if (target) { tap(target); return 'ok'; }
+          }
+          if (backs >= 2) break;
+          var before = pageMark();
+          if (!goBack()) break;
+          backs++;
+          await waitChange(before, 2000);
+        }
+        return 'notfound';
         """
         webView.callAsyncJavaScript(body,
                                     arguments: ["parent": parent, "child": child],
