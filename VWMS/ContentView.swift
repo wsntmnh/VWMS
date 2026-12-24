@@ -2,6 +2,76 @@ import SwiftUI
 import WebKit
 import AVFoundation
 import UIKit
+import Security
+import CryptoKit
+
+
+// MARK: - 账号密码本机存储（Keychain）
+
+struct SavedCredential: Codable {
+    var username: String
+    var password: String
+}
+
+enum CredentialStore {
+    private static let service = "com.shidongliang.vwms.credentials"
+    private static let account = "vwms-login"
+
+    static func load() -> SavedCredential? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return nil }
+        return try? JSONDecoder().decode(SavedCredential.self, from: data)
+    }
+
+    @discardableResult
+    static func save(_ credential: SavedCredential) -> Bool {
+        guard let data = try? JSONEncoder().encode(credential) else { return false }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecSuccess { return true }
+        if status == errSecItemNotFound {
+            var add = query
+            attributes.forEach { add[$0.key] = $0.value }
+            return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        }
+        return false
+    }
+
+    static func delete() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+/// WKScriptMessageHandler 强引用代理，避免 webView 配置与 model 循环引用。
+final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(_ target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
 
 // MARK: - 网页模型
 
@@ -13,19 +83,33 @@ final class WebViewModel: NSObject, ObservableObject {
     @Published var loadError: String?
     @Published var toast: String?
     @Published var pendingExternalURL: URL?
+    @Published var savedUsername: String?
+    @Published var autoFillEnabled: Bool {
+        didSet { UserDefaults.standard.set(autoFillEnabled, forKey: "vwms.autofill.enabled") }
+    }
+    @Published var pendingSaveCredential: SavedCredential?
+    private var declinedFingerprints: Set<String> = []
 
     let webView: WKWebView
     private var toastTask: Task<Void, Never>?
 
     override init() {
+        UserDefaults.standard.register(defaults: ["vwms.autofill.enabled": true])
+        autoFillEnabled = UserDefaults.standard.bool(forKey: "vwms.autofill.enabled")
+        savedUsername = CredentialStore.load()?.username
         let config = WKWebViewConfiguration()
         // 默认数据存储：Cookie 持久化，登录一次后保持登录。
         config.websiteDataStore = .default()
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
+        config.userContentController.addUserScript(
+            WKUserScript(source: Self.credentialScript,
+                         injectionTime: .atDocumentEnd,
+                         forMainFrameOnly: false))
         webView = WKWebView(frame: .zero, configuration: config)
         super.init()
+        config.userContentController.add(WeakScriptMessageHandler(self), name: "vwmsCred")
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
@@ -163,6 +247,176 @@ final class WebViewModel: NSObject, ObservableObject {
         }
     }
 
+
+    // MARK: 账号密码自动记录与填充
+
+    /// 注入网页：检测密码框；点登录/提交/回车时把账号密码发给原生；
+    /// 密码框出现时通知原生自动填充。只在上汽域名页面由原生侧校验接收。
+    static let credentialScript = """
+    (function(){
+      if (window.__vwmsCredInstalled) return;
+      window.__vwmsCredInstalled = true;
+      function visible(el){
+        if (!el || el.disabled) return false;
+        var r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        var s = getComputedStyle(el);
+        return s.display !== 'none' && s.visibility !== 'hidden';
+      }
+      function fields(){
+        var pw = null;
+        var inputs = document.querySelectorAll('input');
+        for (var i = 0; i < inputs.length; i++) {
+          if ((inputs[i].type || '').toLowerCase() === 'password' && visible(inputs[i])) { pw = inputs[i]; break; }
+        }
+        if (!pw) return null;
+        var user = null;
+        for (var j = 0; j < inputs.length; j++) {
+          if (inputs[j] === pw) break;
+          var t = (inputs[j].type || 'text').toLowerCase();
+          if (['text','email','tel','number',''].indexOf(t) >= 0 && visible(inputs[j]) && !inputs[j].readOnly) user = inputs[j];
+        }
+        return user ? {user: user, pw: pw} : null;
+      }
+      function send(){
+        var f = fields();
+        if (!f) return;
+        var u = (f.user.value || '').trim();
+        var p = f.pw.value || '';
+        if (!u || !p) return;
+        try { window.webkit.messageHandlers.vwmsCred.postMessage({type:'credential', username:u, password:p}); } catch(e) {}
+      }
+      function ready(){
+        if (fields()) {
+          try { window.webkit.messageHandlers.vwmsCred.postMessage({type:'loginReady'}); } catch(e) {}
+        }
+      }
+      document.addEventListener('submit', function(){ send(); }, true);
+      document.addEventListener('click', function(e){
+        var el = e.target && e.target.closest ? e.target.closest('button, input[type=submit], a, [role=button]') : null;
+        if (!el) return;
+        var text = ((el.innerText || el.value || '') + '').trim();
+        if ((el.type || '').toLowerCase() === 'submit' || /登录|登陆|登 录/.test(text)) send();
+      }, true);
+      document.addEventListener('keydown', function(e){
+        if (e.key === 'Enter' && e.target && (e.target.type || '').toLowerCase() === 'password') send();
+      }, true);
+      var lastReady = 0;
+      function checkReady(){
+        var now = Date.now();
+        if (now - lastReady < 1500) return;
+        if (fields()) { lastReady = now; ready(); }
+      }
+      try {
+        new MutationObserver(checkReady).observe(document.documentElement, {childList:true, subtree:true});
+      } catch(e) {}
+      setTimeout(checkReady, 300);
+      setTimeout(checkReady, 1200);
+    })();
+    """
+
+    private func fingerprint(_ c: SavedCredential) -> String {
+        let digest = SHA256.hash(data: Data((c.username + "\u{1}" + c.password).utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    func handleCapturedCredential(_ credential: SavedCredential) {
+        if let existing = CredentialStore.load() {
+            if existing.username == credential.username && existing.password == credential.password {
+                savedUsername = existing.username
+                return
+            }
+            // 已保存过：密码变更直接更新，不再弹窗打扰。
+            if CredentialStore.save(credential) {
+                savedUsername = credential.username
+                showToast("已更新保存的账号密码")
+            }
+            return
+        }
+        if declinedFingerprints.contains(fingerprint(credential)) { return }
+        pendingSaveCredential = credential
+    }
+
+    func confirmSaveCredential() {
+        guard let credential = pendingSaveCredential else { return }
+        pendingSaveCredential = nil
+        if CredentialStore.save(credential) {
+            savedUsername = credential.username
+            showToast("账号密码已保存到本机")
+        } else {
+            showToast("保存失败，请重试")
+        }
+    }
+
+    func declineSaveCredential() {
+        if let credential = pendingSaveCredential {
+            declinedFingerprints.insert(fingerprint(credential))
+        }
+        pendingSaveCredential = nil
+    }
+
+    func clearSavedCredential() {
+        CredentialStore.delete()
+        savedUsername = nil
+        showToast("已清除保存的账号密码")
+    }
+
+    /// 自动填入账号密码，只填值不点登录，登录由用户自己点。
+    func autoFillCredential() {
+        guard autoFillEnabled, let credential = CredentialStore.load() else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: [credential.username, credential.password]),
+              let json = String(data: data, encoding: .utf8) else { return }
+        let js = """
+        (function(){
+          var vals = \(json);
+          function docs(root, out){
+            out.push(root);
+            try {
+              var frames = root.querySelectorAll('iframe');
+              for (var i = 0; i < frames.length; i++) {
+                try { if (frames[i].contentDocument) docs(frames[i].contentDocument, out); } catch(e) {}
+              }
+            } catch(e) {}
+            return out;
+          }
+          function visible(el){
+            if (!el || el.disabled || el.readOnly) return false;
+            var r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            var s = el.ownerDocument.defaultView.getComputedStyle(el);
+            return s.display !== 'none' && s.visibility !== 'hidden';
+          }
+          function setVal(el, v){
+            var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+            if (setter && setter.set) { setter.set.call(el, v); } else { el.value = v; }
+            el.dispatchEvent(new Event('input', {bubbles:true}));
+            el.dispatchEvent(new Event('change', {bubbles:true}));
+          }
+          var all = docs(document, []);
+          for (var d = 0; d < all.length; d++) {
+            var inputs = all[d].querySelectorAll('input');
+            var pw = null, pwIndex = -1;
+            for (var i = 0; i < inputs.length; i++) {
+              if ((inputs[i].type || '').toLowerCase() === 'password' && visible(inputs[i])) { pw = inputs[i]; pwIndex = i; break; }
+            }
+            if (!pw) continue;
+            var user = null;
+            for (var j = 0; j < pwIndex; j++) {
+              var t = (inputs[j].type || 'text').toLowerCase();
+              if (['text','email','tel','number',''].indexOf(t) >= 0 && visible(inputs[j])) user = inputs[j];
+            }
+            if (!user) continue;
+            if (pw.value) return 'already';
+            setVal(user, vals[0]);
+            setVal(pw, vals[1]);
+            return 'filled';
+          }
+          return 'nofield';
+        })()
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
     private func syncState() {
         isLoading = webView.isLoading
         canGoBack = webView.canGoBack
@@ -184,6 +438,10 @@ extension WebViewModel: WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         syncState()
+        autoFillCredential()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.autoFillCredential()
+        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -325,6 +583,29 @@ extension WebViewModel: WKNavigationDelegate, WKUIDelegate {
         }
         while let presented = top.presentedViewController { top = presented }
         top.present(alert, animated: true)
+    }
+}
+
+
+extension WebViewModel: WKScriptMessageHandler {
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        // 只接收上汽域名页面发来的消息，防止其它页面套取/写入凭据。
+        let host = message.frameInfo.securityOrigin.host.lowercased()
+        guard host == "saicmotor.com" || host.hasSuffix(".saicmotor.com") else { return }
+        guard let body = message.body as? [String: Any],
+              let type = body["type"] as? String else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if type == "loginReady" {
+                self.autoFillCredential()
+            } else if type == "credential",
+                      let username = body["username"] as? String,
+                      let password = body["password"] as? String,
+                      !username.isEmpty, !password.isEmpty {
+                self.handleCapturedCredential(SavedCredential(username: username, password: password))
+            }
+        }
     }
 }
 
@@ -558,6 +839,7 @@ struct ScannerView: UIViewControllerRepresentable {
 struct ContentView: View {
     @StateObject private var model = WebViewModel()
     @State private var showingScanner = false
+    @State private var showingAccount = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -601,6 +883,19 @@ struct ContentView: View {
             )
             .ignoresSafeArea()
         }
+        .sheet(isPresented: $showingAccount) {
+            accountSheet
+        }
+        .alert("保存账号密码到本机？",
+               isPresented: Binding(
+                   get: { model.pendingSaveCredential != nil },
+                   set: { if !$0 { model.declineSaveCredential() } }
+               )) {
+            Button("不保存", role: .cancel) { model.declineSaveCredential() }
+            Button("保存") { model.confirmSaveCredential() }
+        } message: {
+            Text("账号 \(model.pendingSaveCredential?.username ?? "") 的密码将加密保存在本机钥匙串，下次打开登录页自动填入，不会上传。")
+        }
         .alert("打开外部链接？",
                isPresented: Binding(
                    get: { model.pendingExternalURL != nil },
@@ -620,6 +915,45 @@ struct ContentView: View {
         } message: {
             Text(model.pendingExternalURL?.absoluteString ?? "")
         }
+    }
+
+
+    private var accountSheet: some View {
+        NavigationStack {
+            Form {
+                Section("已保存账号") {
+                    if let username = model.savedUsername {
+                        LabeledContent("账号", value: username)
+                        Text("密码已加密保存在本机钥匙串，不显示明文。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("还没有保存账号。手动登录一次，点登录时会提示保存。")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Section {
+                    Toggle("自动填充账号密码", isOn: $model.autoFillEnabled)
+                } footer: {
+                    Text("打开登录页自动填入，不自动点登录，登录按钮由你自己点。")
+                }
+                if model.savedUsername != nil {
+                    Section {
+                        Button("清除已保存账号密码", role: .destructive) {
+                            model.clearSavedCredential()
+                        }
+                    }
+                }
+            }
+            .navigationTitle("账号")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showingAccount = false }
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 
     private var toolbar: some View {
@@ -645,6 +979,15 @@ struct ContentView: View {
                 .padding(.leading, 4)
 
             Spacer()
+
+            Button {
+                showingAccount = true
+            } label: {
+                Label("账号", systemImage: "person.crop.circle")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .frame(height: 36)
+            }
 
             Button {
                 startScan()
