@@ -103,3 +103,4 @@ document（capture 阶段 pointerdown/touchstart/click/
 focusin），SPA 重渲染不失效；点 VIN 框所在行（VIN 标签/
 扫码图标区域）也触发；等待标记 3 秒自动重置，扫码页
 关闭/取消后状态必重置，原生节流缩短，确保每次点都跳。
+同版追加：屏蔽网页原扫码按钮——VIN 框右侧原扫码图标点击被拦截（capture 阻止网页慢扫码打开），改为打开原生扫码页。
