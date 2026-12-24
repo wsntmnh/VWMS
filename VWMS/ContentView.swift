@@ -91,6 +91,13 @@ final class WebViewModel: NSObject, ObservableObject {
         didSet { UserDefaults.standard.set(autoLoginEnabled, forKey: "vwms.autologin.enabled") }
     }
     @Published var pendingSaveCredential: SavedCredential?
+    /// 快捷目标页路由记忆：子项名 → URL。手动进过一次目标页后记住，
+    /// 之后快捷优先直接跳路由，不再依赖模拟点击一级模块（首页点击无效的兜底）。
+    @Published var rememberedRoutes: [String: String] =
+        UserDefaults.standard.dictionary(forKey: "vwms.quick.routes") as? [String: String] ?? [:]
+    static let quickRouteTargets: Set<String> = [
+        "入库扫描", "出库扫描", "库存查询", "下线扫描", "入库检查", "出库PDI检查"
+    ]
     private var declinedFingerprints: Set<String> = []
     /// 自动登录防循环：上次自动点击登录的时间与在途标记。
     private var lastAutoLoginAttemptAt: Date?
@@ -116,6 +123,10 @@ final class WebViewModel: NSObject, ObservableObject {
             WKUserScript(source: Self.credentialScript,
                          injectionTime: .atDocumentEnd,
                          forMainFrameOnly: false))
+        config.userContentController.addUserScript(
+            WKUserScript(source: Self.routeScript,
+                         injectionTime: .atDocumentEnd,
+                         forMainFrameOnly: true))
         webView = WKWebView(frame: .zero, configuration: config)
         super.init()
         config.userContentController.add(WeakScriptMessageHandler(self), name: "vwmsCred")
@@ -300,6 +311,8 @@ final class WebViewModel: NSObject, ObservableObject {
     /// 已在二级页时直接点子项；找不到时点「首页」或自动返回上一级
     /// （最多 2 级）再重试；失败按卡住的步骤提示，方便截图反馈。
     /// 只点菜单入口，不点任何提交/确认按钮。
+    /// 已记住目标页路由时优先直接跳路由（真机证实首页模拟点击一级
+    /// 模块无效、二级页点子项有效，路由直达绕开首页点击）。
     func quickNavigate(parent: String, child: String,
                        completion: ((Bool) -> Void)? = nil) {
         guard !isQuickNavigating else { return }
@@ -412,11 +425,44 @@ final class WebViewModel: NSObject, ObservableObject {
         // 成功即停，避免多层重复触发。check 返回 true 表示已生效。
         async function tapChain(el, check){
           var chain = [];
-          var cur = el;
-          while (cur && chain.length < 4) {
-            if (visible(cur)) chain.push(cur);
-            cur = cur.parentElement;
+          function pushCand(c){
+            if (c && visible(c) && chain.indexOf(c) < 0 &&
+                c.tagName !== 'BODY' && c.tagName !== 'HTML') chain.push(c);
           }
+          pushCand(el);
+          // 首页模块卡片：文字中心坐标处最上层元素（可能盖着图标/遮罩，
+          // 事件绑在它身上，点文字本身没反应）。
+          try {
+            el.scrollIntoView({block: 'center'});
+            var er = el.getBoundingClientRect();
+            var top = el.ownerDocument.elementFromPoint(
+              er.left + er.width / 2, er.top + er.height / 2);
+            pushCand(top);
+          } catch(e) {}
+          var cur = el;
+          var levels = 0;
+          while (cur && levels < 4) {
+            pushCand(cur);
+            cur = cur.parentElement;
+            levels++;
+          }
+          // 卡片容器：向上找面积明显变大的祖先（整张卡片可点时点它）。
+          try {
+            var base = el.getBoundingClientRect();
+            var baseArea = Math.max(base.width * base.height, 1);
+            var anc = el.parentElement;
+            var depth = 0;
+            while (anc && depth < 6) {
+              var ar = anc.getBoundingClientRect();
+              if (ar.width * ar.height >= baseArea * 6 && ar.width >= 120) {
+                pushCand(anc);
+                break;
+              }
+              anc = anc.parentElement;
+              depth++;
+            }
+          } catch(e) {}
+          chain = chain.slice(0, 7);
           for (var i = 0; i < chain.length; i++) {
             fireTap(chain[i]);
             var waited = 0;
@@ -470,6 +516,43 @@ final class WebViewModel: NSObject, ObservableObject {
           } catch(e) {}
           return false;
         }
+        function navTitle(){
+          var sels = ['.van-nav-bar__title', '[class*="nav-bar__title"]',
+                      '[class*="navbar__title"]', '[class*="navBar__title"]'];
+          var all = docs(document, []);
+          for (var d = 0; d < all.length; d++) {
+            for (var s = 0; s < sels.length; s++) {
+              var els = [];
+              try { els = all[d].querySelectorAll(sels[s]); } catch(e) {}
+              for (var i = 0; i < els.length; i++) {
+                if (visible(els[i])) return norm(els[i].innerText || els[i].textContent || '');
+              }
+            }
+          }
+          return '';
+        }
+        function arrived(){
+          return navTitle() === norm(child) || (hasVinInput() && !!findText(child));
+        }
+        // 路由记忆直达：已记住目标页 URL 时直接跳，轮询确认到达；
+        // 跳不过去（路由失效/被登录拦截）再落回下面的模拟点击。
+        if (savedRoute) {
+          if (arrived()) return 'ok';
+          try {
+            var u = new URL(savedRoute);
+            if (u.origin === location.origin && u.hash && u.hash !== location.hash) {
+              location.hash = u.hash;
+            } else if (u.href !== location.href) {
+              location.href = u.href;
+            }
+          } catch(e) {}
+          var routeWaited = 0;
+          while (routeWaited <= 3000) {
+            await sleep(200);
+            routeWaited += 200;
+            if (arrived()) return 'ok';
+          }
+        }
         var deadline = Date.now() + 10000;
         var backs = 0;
         var enteredParent = false;
@@ -522,7 +605,8 @@ final class WebViewModel: NSObject, ObservableObject {
         return enteredParent ? 'child-notfound' : 'parent-notfound';
         """
         webView.callAsyncJavaScript(body,
-                                    arguments: ["parent": parent, "child": child],
+                                    arguments: ["parent": parent, "child": child,
+                                                "savedRoute": rememberedRoutes[child] ?? ""],
                                     in: nil,
                                     in: .page) { [weak self] result in
             DispatchQueue.main.async {
@@ -621,6 +705,66 @@ final class WebViewModel: NSObject, ObservableObject {
       setTimeout(checkReady, 1200);
     })();
     """
+
+
+    /// 注入网页：监听 hash 路由与导航栏标题，标题命中快捷目标页时
+    /// 把当前 URL 报给原生持久化，之后快捷可从首页直达。
+    static let routeScript = """
+    (function(){
+      if (window.__vwmsRouteInstalled) return;
+      window.__vwmsRouteInstalled = true;
+      var targets = ['入库扫描','出库扫描','库存查询','下线扫描','入库检查','出库PDI检查'];
+      function norm(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
+      function navTitle(){
+        var sels = ['.van-nav-bar__title', '[class*="nav-bar__title"]',
+                    '[class*="navbar__title"]', '[class*="navBar__title"]'];
+        for (var s = 0; s < sels.length; s++) {
+          var els = [];
+          try { els = document.querySelectorAll(sels[s]); } catch(e) {}
+          for (var i = 0; i < els.length; i++) {
+            var r = els[i].getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) return norm(els[i].innerText || els[i].textContent || '');
+          }
+        }
+        return '';
+      }
+      var lastSent = '';
+      function check(){
+        var title = navTitle();
+        if (targets.indexOf(title) < 0) return;
+        var key = title + '|' + location.href;
+        if (key === lastSent) return;
+        lastSent = key;
+        try {
+          window.webkit.messageHandlers.vwmsCred.postMessage(
+            {type: 'route', child: title, url: location.href});
+        } catch(e) {}
+      }
+      var timer = null;
+      function schedule(){
+        if (timer) return;
+        timer = setTimeout(function(){ timer = null; check(); }, 400);
+      }
+      window.addEventListener('hashchange', schedule);
+      window.addEventListener('popstate', schedule);
+      try {
+        new MutationObserver(schedule).observe(document.documentElement,
+          {childList: true, subtree: true, characterData: true});
+      } catch(e) {}
+      setTimeout(check, 500);
+      setTimeout(check, 1500);
+    })();
+    """
+
+    func rememberRoute(child: String, url: String) {
+        guard Self.quickRouteTargets.contains(child),
+              let parsed = URL(string: url),
+              let host = parsed.host?.lowercased(),
+              host == "saicmotor.com" || host.hasSuffix(".saicmotor.com") else { return }
+        if rememberedRoutes[child] == url { return }
+        rememberedRoutes[child] = url
+        UserDefaults.standard.set(rememberedRoutes, forKey: "vwms.quick.routes")
+    }
 
     private func fingerprint(_ c: SavedCredential) -> String {
         let digest = SHA256.hash(data: Data((c.username + "\u{1}" + c.password).utf8))
@@ -984,7 +1128,11 @@ extension WebViewModel: WKScriptMessageHandler {
               let type = body["type"] as? String else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if type == "loginReady" {
+            if type == "route",
+               let child = body["child"] as? String,
+               let url = body["url"] as? String {
+                self.rememberRoute(child: child, url: url)
+            } else if type == "loginReady" {
                 self.autoFillCredential()
             } else if type == "credential",
                       let username = body["username"] as? String,
@@ -1330,13 +1478,20 @@ struct ContentView: View {
                                 model.quickNavigate(parent: item.parent, child: item.child)
                             }
                         } label: {
-                            Label(item.child, systemImage: item.icon)
-                                .font(.body.weight(.medium))
+                            HStack {
+                                Label(item.child, systemImage: item.icon)
+                                    .font(.body.weight(.medium))
+                                Spacer()
+                                if model.rememberedRoutes[item.child] != nil {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.green)
+                                }
+                            }
                         }
                         .disabled(model.isQuickNavigating)
                     }
                 } footer: {
-                    Text("自动点进对应页面；找不到入口时会提示手动点。提交确认仍由你自己点。")
+                    Text("首次手动进一次目标页，之后快捷可从首页直达（带勾的已记住）。提交确认仍由你自己点。")
                 }
             }
             .navigationTitle("快捷")
