@@ -1,6 +1,7 @@
 import SwiftUI
 import WebKit
 import AVFoundation
+import Vision
 import UIKit
 import Security
 
@@ -1783,7 +1784,8 @@ struct WebViewContainer: UIViewRepresentable {
 
 // MARK: - 原生扫码
 
-final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate,
+    AVCaptureVideoDataOutputSampleBufferDelegate {
     var onScan: ((String) -> Void)?
     var onCancel: (() -> Void)?
 
@@ -1792,6 +1794,13 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var device: AVCaptureDevice?
     private var delivered = false
+    /// OCR 兜底：玻璃后标签反光/倾斜时条码读不出，识别画面中
+    /// 17 位 VIN 文本。节流约 0.5 秒一帧；校验位通过立即返回，
+    /// 校验不过的候选要连续两帧一致才返回，防误读。
+    private let ocrQueue = DispatchQueue(label: "vwms.scanner.ocr")
+    private var lastOCRAt = Date.distantPast
+    private var lastOCRCandidate: String?
+    private let focusBox = UIView()
     private let cancelButton = UIButton(type: .system)
     private let torchButton = UIButton(type: .system)
     private let hintLabel = UILabel()
@@ -1800,6 +1809,8 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         super.viewDidLoad()
         view.backgroundColor = .black
         setupControls()
+        let tap = UITapGestureRecognizer(target: self, action: #selector(tapToFocus(_:)))
+        view.addGestureRecognizer(tap)
         checkPermission()
     }
 
@@ -1807,6 +1818,8 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         super.viewWillAppear(animated)
         // 每次打开扫码页重置防重复标记，避免 VC 被复用时第二次扫码不返回。
         delivered = false
+        lastOCRCandidate = nil
+        lastOCRAt = .distantPast
         sessionQueue.async { [session] in
             if !session.inputs.isEmpty && !session.isRunning {
                 session.startRunning()
@@ -1851,7 +1864,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         torchButton.addTarget(self, action: #selector(torchTapped), for: .touchUpInside)
         view.addSubview(torchButton)
 
-        hintLabel.text = "对准车架号条码或二维码，扫到自动填入后6位"
+        hintLabel.text = "对准车架号条码/二维码/VIN文字，点画面可对焦"
         hintLabel.textColor = .white
         hintLabel.font = .systemFont(ofSize: 15, weight: .medium)
         hintLabel.textAlignment = .center
@@ -1942,6 +1955,16 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
                 ]
                 output.metadataObjectTypes = wanted.filter { output.availableMetadataObjectTypes.contains($0) }
             }
+            // 视频帧输出给 OCR 兜底（与条码识别并行，谁先认出谁返回）。
+            let videoOutput = AVCaptureVideoDataOutput()
+            videoOutput.alwaysDiscardsLateVideoFrames = true
+            videoOutput.videoSettings = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ]
+            if self.session.canAddOutput(videoOutput) {
+                self.session.addOutput(videoOutput)
+                videoOutput.setSampleBufferDelegate(self, queue: self.ocrQueue)
+            }
             self.session.commitConfiguration()
 
             // 连续自动对焦/曝光，贴近标签也能快速对上。
@@ -1975,18 +1998,148 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
     func metadataOutput(_ output: AVCaptureMetadataOutput,
                         didOutput metadataObjects: [AVMetadataObject],
                         from connection: AVCaptureConnection) {
-        guard !delivered else { return }
         for object in metadataObjects {
             guard let readable = object as? AVMetadataMachineReadableCodeObject,
                   let value = readable.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !value.isEmpty else { continue }
-            delivered = true
+            deliver(value)
+            return
+        }
+    }
+
+    /// 条码/OCR 谁先认出谁返回，只返回一次。
+    private func deliver(_ value: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.delivered else { return }
+            self.delivered = true
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            sessionQueue.async { [session] in
+            self.sessionQueue.async { [session = self.session] in
                 if session.isRunning { session.stopRunning() }
             }
-            onScan?(value)
+            self.onScan?(value)
+        }
+    }
+
+    // MARK: OCR 兜底（Vision 识别 VIN 文本）
+
+    func captureOutput(_ output: AVCaptureOutput,
+                       didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        let now = Date()
+        guard now.timeIntervalSince(lastOCRAt) >= 0.5,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        lastOCRAt = now
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["en-US"]
+        request.usesLanguageCorrection = false
+        // 后置摄像头竖屏画面：缓冲为横向，.right 转正后识别。
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer,
+                                            orientation: .right, options: [:])
+        guard (try? handler.perform([request])) != nil,
+              let observations = request.results else { return }
+        var candidates: [String] = []
+        for observation in observations {
+            for candidate in observation.topCandidates(3) {
+                candidates.append(contentsOf: Self.vinCandidates(in: candidate.string))
+            }
+        }
+        guard !candidates.isEmpty else { return }
+        // 校验位通过的优先，立即返回。
+        if let valid = candidates.first(where: Self.vinCheckDigitValid) {
+            deliver(valid)
             return
+        }
+        // 校验不过：同一候选连续两帧一致才返回，防单帧误读。
+        if let repeated = candidates.first(where: { $0 == lastOCRCandidate }) {
+            deliver(repeated)
+            return
+        }
+        lastOCRCandidate = candidates.first
+    }
+
+    /// 从 OCR 文本里提取 17 位 VIN 候选（[A-HJ-NPR-Z0-9]{17}，
+    /// 不含 I/O/Q）；长串里滑动取窗，标签上 VIN 常与其它文字连读。
+    static func vinCandidates(in text: String) -> [String] {
+        let cleaned = text.uppercased().filter { $0.isLetter || $0.isNumber }
+        let chars = Array(cleaned)
+        guard chars.count >= 17 else { return [] }
+        let allowed = Set("ABCDEFGHJKLMNPRSTUVWXYZ0123456789")
+        var results: [String] = []
+        for start in 0...(chars.count - 17) {
+            let window = Array(chars[start..<(start + 17)])
+            if window.allSatisfy({ allowed.contains($0) }) {
+                let vin = String(window)
+                if !results.contains(vin) { results.append(vin) }
+            }
+        }
+        return results
+    }
+
+    /// VIN 第 9 位校验位验证（权重法）。
+    static func vinCheckDigitValid(_ vin: String) -> Bool {
+        let transliteration: [Character: Int] = [
+            "A": 1, "B": 2, "C": 3, "D": 4, "E": 5, "F": 6, "G": 7, "H": 8,
+            "J": 1, "K": 2, "L": 3, "M": 4, "N": 5, "P": 7, "R": 9,
+            "S": 2, "T": 3, "U": 4, "V": 5, "W": 6, "X": 7, "Y": 8, "Z": 9
+        ]
+        let weights = [8, 7, 6, 5, 4, 3, 2, 10, 0, 9, 8, 7, 6, 5, 4, 3, 2]
+        let chars = Array(vin)
+        guard chars.count == 17 else { return false }
+        var sum = 0
+        for (index, ch) in chars.enumerated() {
+            let value = ch.isNumber ? ch.wholeNumberValue : transliteration[ch]
+            guard let value else { return false }
+            sum += value * weights[index]
+        }
+        let remainder = sum % 11
+        let expected: Character = remainder == 10 ? "X" : Character(String(remainder))
+        return chars[8] == expected
+    }
+
+    // MARK: 点按对焦
+
+    @objc private func tapToFocus(_ gesture: UITapGestureRecognizer) {
+        let point = gesture.location(in: view)
+        // 点在按钮上时不抢对焦。
+        if cancelButton.frame.contains(point) || torchButton.frame.contains(point) { return }
+        showFocusBox(at: point)
+        guard let device, let previewLayer else { return }
+        let devicePoint = previewLayer.captureDevicePointConverted(fromLayerPoint: point)
+        sessionQueue.async {
+            guard (try? device.lockForConfiguration()) != nil else { return }
+            if device.isFocusPointOfInterestSupported {
+                device.focusPointOfInterest = devicePoint
+            }
+            if device.isFocusModeSupported(.autoFocus) {
+                device.focusMode = .autoFocus
+            }
+            if device.isExposurePointOfInterestSupported {
+                device.exposurePointOfInterest = devicePoint
+            }
+            if device.isExposureModeSupported(.autoExpose) {
+                device.exposureMode = .autoExpose
+            }
+            device.unlockForConfiguration()
+        }
+    }
+
+    private func showFocusBox(at point: CGPoint) {
+        focusBox.layer.borderColor = UIColor.systemYellow.cgColor
+        focusBox.layer.borderWidth = 1.5
+        focusBox.backgroundColor = .clear
+        focusBox.isUserInteractionEnabled = false
+        focusBox.frame = CGRect(x: point.x - 36, y: point.y - 36, width: 72, height: 72)
+        if focusBox.superview == nil { view.addSubview(focusBox) }
+        view.bringSubviewToFront(focusBox)
+        focusBox.alpha = 1
+        focusBox.transform = CGAffineTransform(scaleX: 1.25, y: 1.25)
+        UIView.animate(withDuration: 0.25, animations: {
+            self.focusBox.transform = .identity
+        }) { _ in
+            UIView.animate(withDuration: 0.4, delay: 0.5, animations: {
+                self.focusBox.alpha = 0
+            })
         }
     }
 
