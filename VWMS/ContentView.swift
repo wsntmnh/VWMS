@@ -123,6 +123,36 @@ final class WebViewModel: NSObject, ObservableObject {
     /// 之后快捷优先直接跳路由，不再依赖模拟点击一级模块（首页点击无效的兜底）。
     @Published var rememberedRoutes: [String: String] =
         UserDefaults.standard.dictionary(forKey: "vwms.quick.routes") as? [String: String] ?? [:]
+    /// 首页（主界面）路由记忆：模块卡片页 URL，驳运完成后回这里，
+    /// 不退到登录页。保存时去掉 token 类参数（过期参数会触发登出）。
+    @Published var rememberedHomeRoute: String? =
+        UserDefaults.standard.string(forKey: "vwms.home.route")
+    /// 去掉 URL query / hash-query 中的 token 类参数，只留路由本身。
+    static func sanitizedRoute(_ url: String) -> String? {
+        guard var comps = URLComponents(string: url),
+              let host = comps.host?.lowercased(),
+              host == "saicmotor.com" || host.hasSuffix(".saicmotor.com") else { return nil }
+        let bad = ["token", "auth", "session", "ticket", "sign", "secret",
+                   "password", "passwd", "credential", "accesskey", "apikey"]
+        func keep(_ item: URLQueryItem) -> Bool {
+            let name = item.name.lowercased()
+            return !bad.contains { name.contains($0) } && name != "code" && name != "key"
+        }
+        if let items = comps.queryItems {
+            let kept = items.filter(keep)
+            comps.queryItems = kept.isEmpty ? nil : kept
+        }
+        if let frag = comps.fragment, let q = frag.firstIndex(of: "?") {
+            let path = String(frag[..<q])
+            let query = String(frag[frag.index(after: q)...])
+            let kept = query.split(separator: "&").filter { pair in
+                let name = pair.split(separator: "=").first.map(String.init)?.lowercased() ?? ""
+                return !bad.contains { name.contains($0) } && name != "code" && name != "key"
+            }
+            comps.fragment = kept.isEmpty ? path : path + "?" + kept.joined(separator: "&")
+        }
+        return comps.string
+    }
     static let quickRouteTargets: Set<String> = [
         "入库扫描", "入库检查", "下线扫描",
         "下线驳运", "入库驳运", "无计划移位（驳运）"
@@ -182,6 +212,23 @@ final class WebViewModel: NSObject, ObservableObject {
                          forMainFrameOnly: false))
         webView = WKWebView(frame: .zero, configuration: config)
         super.init()
+        // 旧版记住的路由可能带过期 token 参数，启动时统一清洗，
+        // 避免快捷跳转带过期参数被踢回登录页。
+        var cleaned: [String: String] = [:]
+        for (child, url) in rememberedRoutes {
+            if let clean = Self.sanitizedRoute(url) { cleaned[child] = clean }
+        }
+        if cleaned != rememberedRoutes {
+            rememberedRoutes = cleaned
+            UserDefaults.standard.set(cleaned, forKey: "vwms.quick.routes")
+        }
+        if let home = rememberedHomeRoute {
+            let cleanHome = Self.sanitizedRoute(home)
+            if cleanHome != home {
+                rememberedHomeRoute = cleanHome
+                UserDefaults.standard.set(cleanHome, forKey: "vwms.home.route")
+            }
+        }
         config.userContentController.add(WeakScriptMessageHandler(self), name: "vwmsCred")
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -476,7 +523,9 @@ final class WebViewModel: NSObject, ObservableObject {
                    snapshot?["hasVin"] == "1" {
                     self.performFillScannedValue(
                         value, scanToken: scanToken, offlineBaseline: nil,
-                        toastLabel: "已自动填入\(transferTitle)")
+                        toastLabel: "已自动填入\(transferTitle)") { [weak self] ok in
+                        if ok { self?.returnHomeAfterTransfer(scanToken: scanToken) }
+                    }
                     return
                 }
                 try? await Task.sleep(nanoseconds: 60_000_000)
@@ -489,9 +538,123 @@ final class WebViewModel: NSObject, ObservableObject {
         }
     }
 
+    /// 驳运填入确认后回主界面（首页），不要停在驳运页、更不要
+    /// 退到登录页。先等成功信息出现（最多约 5 秒，出现失败字样
+    /// 则停下让 Ws 看），然后 hash 跳已记首页路由 / 点「首页」页签，
+    /// 都不行才整页 load 首页（同站 session 还在时直接进首页；
+    /// 若落到登录页，自动登录会立即接管）。
+    private func returnHomeAfterTransfer(scanToken: Int) {
+        Task { @MainActor [weak self] in
+            for _ in 0..<50 {
+                guard let self, self.offlineScanToken == scanToken else { return }
+                let state = await self.pageStateText()
+                if state.contains("失败") || state.contains("错误") || state.contains("异常") {
+                    return
+                }
+                if state.contains("成功") || state.contains("完成") { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                if Task.isCancelled { return }
+            }
+            guard let self, self.offlineScanToken == scanToken else { return }
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard self.offlineScanToken == scanToken else { return }
+            self.navigateHome()
+        }
+    }
+
+    private func pageStateText() async -> String {
+        await withCheckedContinuation { continuation in
+            webView.evaluateJavaScript(
+                "(document.body && document.body.innerText || '').slice(0, 2000)") { value, _ in
+                continuation.resume(returning: value as? String ?? "")
+            }
+        }
+    }
+
+    /// 回主界面：优先已记首页路由 hash 跳转（不整页 reload，
+    /// 不触发登出），其次点底部「首页」页签，最后整页 load 首页。
+    func navigateHome() {
+        let homeRoute = rememberedHomeRoute.flatMap { Self.sanitizedRoute($0) } ?? ""
+        guard let data = try? JSONSerialization.data(withJSONObject: [homeRoute]),
+              let json = String(data: data, encoding: .utf8) else {
+            loadHome(); return
+        }
+        let js = """
+        var savedHome = \(json)[0];
+        function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+        function markers(){
+          var text = (document.body && document.body.innerText) || '';
+          var names = ['入库管理','下线管理','出库管理','库存管理','库内管理','备车管理','选装车管理'];
+          var n = 0;
+          for (var i = 0; i < names.length; i++) if (text.indexOf(names[i]) >= 0) n++;
+          return n;
+        }
+        function hasPassword(){
+          var inputs = document.querySelectorAll('input');
+          for (var i = 0; i < inputs.length; i++) {
+            if ((inputs[i].type || '').toLowerCase() === 'password') {
+              var r = inputs[i].getBoundingClientRect();
+              if (r.width > 0 && r.height > 0) return true;
+            }
+          }
+          return false;
+        }
+        if (markers() >= 3 && !hasPassword()) return 'home';
+        if (savedHome) {
+          try {
+            var u = new URL(savedHome);
+            if (u.origin === location.origin &&
+                u.pathname === location.pathname && u.search === location.search) {
+              if (u.hash && u.hash !== location.hash) location.hash = u.hash;
+              var waited = 0;
+              while (waited < 1200) {
+                await sleep(60); waited += 60;
+                if (markers() >= 3 && !hasPassword()) return 'home';
+              }
+            }
+          } catch(e) {}
+        }
+        var els = document.querySelectorAll('a, button, div, span, li, [role="button"]');
+        var best = null, bestArea = 0;
+        for (var j = 0; j < els.length; j++) {
+          var t = ((els[j].innerText || els[j].textContent || '') + '')
+            .replace(/[\\s\\u00a0\\u3000]+/g, '');
+          if (t !== '首页') continue;
+          var r2 = els[j].getBoundingClientRect();
+          if (r2.width <= 0 || r2.height <= 0) continue;
+          var area = r2.width * r2.height;
+          if (!best || area < bestArea) { best = els[j]; bestArea = area; }
+        }
+        if (best) {
+          try { best.click(); } catch(e) {}
+          var waited2 = 0;
+          while (waited2 < 1500) {
+            await sleep(60); waited2 += 60;
+            if (markers() >= 3 && !hasPassword()) return 'home';
+          }
+        }
+        return hasPassword() ? 'login' : 'fail';
+        """
+        webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                var code = ""
+                if case .success(let v) = result, let t = v as? String { code = t }
+                if code == "home" {
+                    self.showToast("已回到主界面")
+                } else if code == "login" {
+                    self.scheduleAutoFillRetries()
+                } else {
+                    self.loadHome()
+                }
+            }
+        }
+    }
+
     private func performFillScannedValue(_ value: String, scanToken: Int,
                                          offlineBaseline: String?,
-                                         toastLabel: String = "已填入") {
+                                         toastLabel: String = "已填入",
+                                         onComplete: ((Bool) -> Void)? = nil) {
         guard let data = try? JSONSerialization.data(withJSONObject: [value]),
               let json = String(data: data, encoding: .utf8) else {
             if offlineBaseline != nil, offlineScanToken == scanToken {
@@ -664,11 +827,13 @@ final class WebViewModel: NSObject, ObservableObject {
                         self.offlineFillSucceededToken = scanToken
                     }
                     self.showToast("\(toastLabel) \(value) 并点确认")
+                    onComplete?(true)
                 case "filled":
                     if self.offlineScanToken == scanToken {
                         self.offlineFillSucceededToken = scanToken
                     }
                     self.showToast("\(toastLabel) \(value)")
+                    onComplete?(true)
                 default:
                     if offlineBaseline != nil,
                        self.offlineScanToken == scanToken {
@@ -676,6 +841,7 @@ final class WebViewModel: NSObject, ObservableObject {
                         self.offlineTransferWatchTask = nil
                     }
                     self.showToast("已复制 \(value)，点输入框长按粘贴")
+                    onComplete?(false)
                 }
             }
         }
@@ -1270,6 +1436,17 @@ final class WebViewModel: NSObject, ObservableObject {
           var t = (inputs[j].type || 'text').toLowerCase();
           if (['text','email','tel','number',''].indexOf(t) >= 0 && visible(inputs[j]) && !inputs[j].readOnly) user = inputs[j];
         }
+        if (!user) {
+          for (var k = 0; k < inputs.length; k++) {
+            if (inputs[k] === pw) continue;
+            var t2 = (inputs[k].type || 'text').toLowerCase();
+            if (['text','email','tel','number',''].indexOf(t2) < 0) continue;
+            if (!visible(inputs[k]) || inputs[k].readOnly) continue;
+            var hint = ((inputs[k].placeholder || '') + (inputs[k].name || '') + (inputs[k].id || '')).toLowerCase();
+            if (/user|account|账号|帐号|用户名|工号/.test(hint)) { user = inputs[k]; break; }
+            if (!user) user = inputs[k];
+          }
+        }
         return user ? {user: user, pw: pw} : null;
       }
       function send(){
@@ -1287,19 +1464,45 @@ final class WebViewModel: NSObject, ObservableObject {
       }
       document.addEventListener('submit', function(){ send(); }, true);
       document.addEventListener('click', function(e){
-        var el = e.target && e.target.closest ? e.target.closest('button, input[type=submit], a, [role=button]') : null;
-        if (!el) return;
-        var text = ((el.innerText || el.value || '') + '').trim();
-        if ((el.type || '').toLowerCase() === 'submit' || /登录|登陆|登 录/.test(text)) send();
+        var el = e.target;
+        for (var depth = 0; el && depth < 6; depth++, el = el.parentElement) {
+          var text = ((el.innerText || el.value || '') + '').replace(/\s+/g, '');
+          if ((el.type || '').toLowerCase() === 'submit'
+              || text === '登录' || text === '登陆' || text === '立即登录') { send(); return; }
+        }
       }, true);
       document.addEventListener('keydown', function(e){
         if (e.key === 'Enter' && e.target && (e.target.type || '').toLowerCase() === 'password') send();
       }, true);
       var lastReady = 0;
+      var lastSentCred = '';
+      var lastInside = 0;
       function checkReady(){
         var now = Date.now();
-        if (now - lastReady >= 1500 && fields()) { lastReady = now; ready(); }
+        var f = fields();
+        if (f) {
+          if (now - lastReady >= 1000) { lastReady = now; ready(); }
+          // 账号密码都填了就先报给原生暂存（原生等确认进站内才存），
+          // 登录按钮是 div 等非标准元素时也不会漏存导致每次手输。
+          var key = (f.user.value || '').trim() + '|' + (f.pw.value || '').length;
+          if (f.user.value && f.pw.value && key !== lastSentCred) {
+            lastSentCred = key; send();
+          }
+          return;
+        }
+        // 已在站内（模块卡片出现且无密码框）：通知原生重置自动登录计数。
+        if (now - lastInside >= 3000) {
+          var text = (document.body && document.body.innerText) || '';
+          var names = ['入库管理','下线管理','出库管理','库存管理','库内管理','备车管理'];
+          var n = 0;
+          for (var i = 0; i < names.length; i++) if (text.indexOf(names[i]) >= 0) n++;
+          if (n >= 3) {
+            lastInside = now;
+            try { window.webkit.messageHandlers.vwmsCred.postMessage({type:'inside'}); } catch(e) {}
+          }
+        }
       }
+      setInterval(checkReady, 1000);
       try {
         new MutationObserver(checkReady).observe(document.documentElement, {childList:true, subtree:true});
       } catch(e) {}
@@ -1378,9 +1581,32 @@ final class WebViewModel: NSObject, ObservableObject {
         return best;
       }
       var lastSent = '';
+      function isHome(){
+        var inputs = document.querySelectorAll('input');
+        for (var i = 0; i < inputs.length; i++) {
+          if ((inputs[i].type || '').toLowerCase() === 'password' && visible(inputs[i])) return false;
+        }
+        var text = (document.body && document.body.innerText) || '';
+        var names = ['入库管理','下线管理','出库管理','库存管理','库内管理','备车管理','选装车管理'];
+        var n = 0;
+        for (var j = 0; j < names.length; j++) if (text.indexOf(names[j]) >= 0) n++;
+        return n >= 3;
+      }
       function check(){
         var title = detectTitle();
-        if (!title) { lastSent = ''; return; }
+        if (!title) {
+          if (isHome()) {
+            var homeKey = 'home|' + location.href;
+            if (homeKey !== lastSent) {
+              lastSent = homeKey;
+              try {
+                window.webkit.messageHandlers.vwmsCred.postMessage(
+                  {type: 'homeRoute', url: location.href});
+              } catch(e) {}
+            }
+          } else { lastSent = ''; }
+          return;
+        }
         var key = title + '|' + location.href;
         if (key === lastSent) return;
         lastSent = key;
@@ -1408,12 +1634,17 @@ final class WebViewModel: NSObject, ObservableObject {
 
     func rememberRoute(child: String, url: String) {
         guard Self.quickRouteTargets.contains(child),
-              let parsed = URL(string: url),
-              let host = parsed.host?.lowercased(),
-              host == "saicmotor.com" || host.hasSuffix(".saicmotor.com") else { return }
-        if rememberedRoutes[child] == url { return }
-        rememberedRoutes[child] = url
+              let clean = Self.sanitizedRoute(url) else { return }
+        if rememberedRoutes[child] == clean { return }
+        rememberedRoutes[child] = clean
         UserDefaults.standard.set(rememberedRoutes, forKey: "vwms.quick.routes")
+    }
+
+    func rememberHomeRoute(url: String) {
+        guard let clean = Self.sanitizedRoute(url) else { return }
+        if rememberedHomeRoute == clean { return }
+        rememberedHomeRoute = clean
+        UserDefaults.standard.set(clean, forKey: "vwms.home.route")
     }
 
     /// 手动点登录时捕获账号密码：不弹确认，等检测到登录成功
@@ -1585,7 +1816,7 @@ final class WebViewModel: NSObject, ObservableObject {
             return null;
           }
           function loginButton(doc){
-            var els = doc.querySelectorAll('button, input[type=submit], input[type=button], a, [role=button]');
+            var els = doc.querySelectorAll('button, input[type=submit], input[type=button], a, [role=button], div, span');
             var contains = null;
             for (var i = 0; i < els.length; i++) {
               var el = els[i];
@@ -1594,7 +1825,11 @@ final class WebViewModel: NSObject, ObservableObject {
               if (((el.className || '') + '').indexOf('disabled') >= 0) continue;
               var text = ((el.innerText || el.value || el.getAttribute('aria-label') || '') + '')
                 .split(' ').join('').split('\\t').join('').split('\\n').join('').toLowerCase();
-              if (['登录','登陆','立即登录','signin','login'].indexOf(text) >= 0) return el;
+              if (['登录','登陆','立即登录','signin','login'].indexOf(text) >= 0) {
+                if (!contains || el.getBoundingClientRect().width * el.getBoundingClientRect().height
+                    < contains.getBoundingClientRect().width * contains.getBoundingClientRect().height) contains = el;
+                continue;
+              }
               if (!contains && (text.indexOf('登录') >= 0 || text.indexOf('登陆') >= 0
                   || text.indexOf('signin') >= 0)) contains = el;
             }
@@ -1627,7 +1862,32 @@ final class WebViewModel: NSObject, ObservableObject {
             var btn = loginButton(all[d]);
             if (btn) {
               window.__vwmsAutoLoginAt = nowMs;
-              setTimeout(function(){ try { btn.click(); } catch(e) {} }, 350);
+              setTimeout(function(){
+                try {
+                  var r = btn.getBoundingClientRect();
+                  var x = r.left + r.width / 2, y = r.top + r.height / 2;
+                  ['pointerdown','mousedown','touchstart','pointerup','mouseup','touchend','click']
+                    .forEach(function(type){
+                      var ev = null;
+                      try {
+                        if (type.indexOf('touch') === 0 && window.TouchEvent) {
+                          var touch = null;
+                          try { touch = new window.Touch({identifier:1, target:btn, clientX:x, clientY:y}); } catch(e) {}
+                          var touches = touch ? [touch] : [];
+                          ev = new window.TouchEvent(type, {bubbles:true, cancelable:true,
+                            touches:(type === 'touchend' ? [] : touches),
+                            targetTouches:(type === 'touchend' ? [] : touches),
+                            changedTouches:touches});
+                        } else if (window.MouseEvent) {
+                          ev = new window.MouseEvent(type, {bubbles:true, cancelable:true,
+                            clientX:x, clientY:y, button:0, buttons:1, view:window});
+                        }
+                      } catch(e) { ev = null; }
+                      if (!ev) { ev = document.createEvent('Event'); ev.initEvent(type, true, true); }
+                      try { btn.dispatchEvent(ev); } catch(e) {}
+                    });
+                } catch(e) { try { btn.click(); } catch(e2) {} }
+              }, 350);
               return 'clicked';
             }
             if (pw.form) {
@@ -1848,6 +2108,13 @@ extension WebViewModel: WKScriptMessageHandler {
                 self.rememberRoute(child: child, url: url)
             } else if type == "vinTapScan" {
                 self.handleVinTapScanRequest()
+            } else if type == "homeRoute",
+                      let url = body["url"] as? String {
+                self.rememberHomeRoute(url: url)
+            } else if type == "inside" {
+                self.autoLoginClickCount = 0
+                self.lastAutoLoginAttemptAt = nil
+                self.checkPendingCredentialSave()
             } else if type == "loginReady" {
                 self.autoFillCredential()
             } else if type == "credential",
