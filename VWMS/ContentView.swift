@@ -1073,18 +1073,51 @@ final class WebViewModel: NSObject, ObservableObject {
           var skipNext = false;
           var allowUntil = 0;
           var awaiting = false;
+          var awaitingTimer = null;
           var lastPointerAt = 0;
-          window.__vwmsVinTapSkipNext = function(){ skipNext = true; awaiting = false; };
-          window.__vwmsVinTapReset = function(){ awaiting = false; };
+          function setAwaiting(){
+            awaiting = true;
+            if (awaitingTimer) clearTimeout(awaitingTimer);
+            // 等待标记 3 秒自动重置：原生没打开扫码页时，
+            // 下一次点框仍能重新触发，不会一直卡住不跳。
+            awaitingTimer = setTimeout(function(){ awaiting = false; }, 3000);
+          }
+          function clearAwaiting(){
+            awaiting = false;
+            if (awaitingTimer) { clearTimeout(awaitingTimer); awaitingTimer = null; }
+          }
+          window.__vwmsVinTapSkipNext = function(){ skipNext = true; clearAwaiting(); };
+          window.__vwmsVinTapReset = function(){ clearAwaiting(); };
           function isVinInput(el){
             if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return false;
             if (el.disabled || el.readOnly) return false;
             var ph = (el.getAttribute('placeholder') || '').toUpperCase();
             return ph.indexOf('VIN') >= 0;
           }
-          function handle(el, e){
+          // 事件委托挂 document（capture）：不绑单个元素，
+          // SPA 重渲染换掉输入框也不失效。点 VIN 输入框本身、
+          // 或它所在行容器（VIN 标签/扫码图标区域）都触发：
+          // 向上找高度不超过约 100px、内含 VIN 输入框的祖先行，
+          // 避免点页面其它区域误触发。
+          function findVinInput(target){
+            if (isVinInput(target)) return target;
+            var cur = target;
+            for (var depth = 0; depth < 5 && cur && cur.querySelectorAll; depth++) {
+              var r = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+              if (r && r.height > 0 && r.height <= 100) {
+                var inputs = cur.querySelectorAll('input, textarea');
+                for (var i = 0; i < inputs.length; i++) {
+                  if (isVinInput(inputs[i])) return inputs[i];
+                }
+              }
+              cur = cur.parentElement;
+            }
+            return null;
+          }
+          function handle(target, e){
             if (!window.__vwmsVinTapScanEnabled) return false;
-            if (!isVinInput(el)) return false;
+            var el = findVinInput(target);
+            if (!el) return false;
             var now = Date.now();
             if (now < allowUntil) return false;
             if (skipNext) {
@@ -1095,14 +1128,13 @@ final class WebViewModel: NSObject, ObservableObject {
             if (e) { e.preventDefault(); e.stopPropagation(); }
             try { el.blur(); } catch(err) {}
             if (awaiting) return true;
-            awaiting = true;
-            setTimeout(function(){ awaiting = false; }, 4000);
+            setAwaiting();
             try {
               window.webkit.messageHandlers.vwmsCred.postMessage({type: 'vinTapScan'});
-            } catch(err) { awaiting = false; }
+            } catch(err) { clearAwaiting(); }
             return true;
           }
-          ['pointerdown', 'touchstart'].forEach(function(type){
+          ['pointerdown', 'touchstart', 'click'].forEach(function(type){
             document.addEventListener(type, function(e){
               lastPointerAt = Date.now();
               handle(e.target, e);
@@ -1129,7 +1161,7 @@ final class WebViewModel: NSObject, ObservableObject {
     func handleVinTapScanRequest() {
         guard vinTapScanEnabled else { return }
         let now = Date()
-        if let last = lastVinTapScanAt, now.timeIntervalSince(last) < 1.5 { return }
+        if let last = lastVinTapScanAt, now.timeIntervalSince(last) < 0.6 { return }
         lastVinTapScanAt = now
         vinTapScanActive = true
         onRequestScan?()
@@ -1138,6 +1170,7 @@ final class WebViewModel: NSObject, ObservableObject {
     /// 扫码成功：清等待标记，下次点 VIN 框继续扫码。
     func scanCompleted() {
         vinTapScanActive = false
+        lastVinTapScanAt = nil
         webView.evaluateJavaScript(
             "window.__vwmsVinTapReset && window.__vwmsVinTapReset();",
             completionHandler: nil)
@@ -1145,6 +1178,7 @@ final class WebViewModel: NSObject, ObservableObject {
 
     /// 扫码取消：若是点 VIN 框触发的，下一次点框放行手动输入。
     func scanCancelled() {
+        lastVinTapScanAt = nil
         if vinTapScanActive {
             vinTapScanActive = false
             webView.evaluateJavaScript(
