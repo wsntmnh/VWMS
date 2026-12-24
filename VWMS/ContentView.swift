@@ -825,10 +825,11 @@ final class WebViewModel: NSObject, ObservableObject {
           chain = chain.slice(0, 7);
           for (var i = 0; i < chain.length; i++) {
             fireTap(chain[i]);
+            if (check()) return true;
             var waited = 0;
-            while (waited <= 600) {
-              await sleep(150);
-              waited += 150;
+            while (waited < 400) {
+              await sleep(80);
+              waited += 80;
               if (check()) return true;
             }
           }
@@ -839,8 +840,8 @@ final class WebViewModel: NSObject, ObservableObject {
           while (waited <= timeoutMs) {
             var el = findText(text);
             if (el) return el;
-            await sleep(200);
-            waited += 200;
+            await sleep(80);
+            waited += 80;
           }
           return null;
         }
@@ -858,8 +859,8 @@ final class WebViewModel: NSObject, ObservableObject {
           while (waited <= timeoutMs) {
             var el = findChild();
             if (el) return el;
-            await sleep(200);
-            waited += 200;
+            await sleep(80);
+            waited += 80;
           }
           return null;
         }
@@ -893,9 +894,9 @@ final class WebViewModel: NSObject, ObservableObject {
             var beforeH = pageMark();
             history.back();
             var waited = 0;
-            while (waited <= 1500) {
-              await sleep(200);
-              waited += 200;
+            while (waited <= 1000) {
+              await sleep(80);
+              waited += 80;
               if (pageMark() !== beforeH) return true;
             }
           } catch(e) {}
@@ -945,16 +946,27 @@ final class WebViewModel: NSObject, ObservableObject {
         // 跳不过去（路由失效/被登录拦截）再落回下面的模拟点击。
         if (savedRoute) {
           if (arrived()) return 'ok';
+          var hashOnly = false;
           try {
             var u = new URL(savedRoute);
-            if (u.origin === location.origin && u.href !== location.href) {
-              location.href = u.href;
+            if (u.origin === location.origin) {
+              if (u.pathname === location.pathname && u.search === location.search) {
+                // SPA hash 路由：只改 hash，不整页 reload，快得多。
+                hashOnly = true;
+                if (u.hash && u.hash !== location.hash) location.hash = u.hash;
+              } else if (u.href !== location.href) {
+                location.href = u.href;
+              }
             }
           } catch(e) {}
+          if (arrived()) return 'ok';
+          // hash 跳转通常几百毫秒内到达；等不到再落回模拟点击，
+          // 不再干等满 3 秒（hash 已相同说明路由没变，更应早落回）。
+          var routeTimeout = hashOnly ? 1200 : 2500;
           var routeWaited = 0;
-          while (routeWaited <= 3000) {
-            await sleep(200);
-            routeWaited += 200;
+          while (routeWaited < routeTimeout) {
+            await sleep(80);
+            routeWaited += 80;
             if (arrived()) return 'ok';
           }
         }
@@ -983,7 +995,7 @@ final class WebViewModel: NSObject, ObservableObject {
               await tapChain(homeEl, function(){
                 return pageMark() !== beforeHome || !!findText(parent);
               });
-              parentEl = await waitFor(parent, 2000);
+              parentEl = await waitFor(parent, 1200);
             }
           }
           if (parentEl) {
@@ -993,7 +1005,7 @@ final class WebViewModel: NSObject, ObservableObject {
             });
             if (!parentOk) return 'parent-no-reaction';
             enteredParent = true;
-            var target = await waitForChild(2500);
+            var target = await waitForChild(1500);
             if (!target) return 'child-notfound';
             var beforeTarget = pageMark();
             var targetOk = await tapChain(target, function(){
@@ -1005,7 +1017,7 @@ final class WebViewModel: NSObject, ObservableObject {
           backs++;
           var wentBack = await goBack();
           if (!wentBack && backs >= 2) break;
-          await sleep(400);
+          await sleep(150);
         }
         return enteredParent ? 'child-notfound' : 'parent-notfound';
         """
@@ -1780,6 +1792,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var device: AVCaptureDevice?
     private var delivered = false
+    private let cancelButton = UIButton(type: .system)
     private let torchButton = UIButton(type: .system)
     private let hintLabel = UILabel()
 
@@ -1788,6 +1801,20 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         view.backgroundColor = .black
         setupControls()
         checkPermission()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        // 每次打开扫码页重置防重复标记，避免 VC 被复用时第二次扫码不返回。
+        delivered = false
+        sessionQueue.async { [session] in
+            if !session.inputs.isEmpty && !session.isRunning {
+                session.startRunning()
+            }
+        }
+        view.bringSubviewToFront(cancelButton)
+        view.bringSubviewToFront(torchButton)
+        view.bringSubviewToFront(hintLabel)
     }
 
     override func viewDidLayoutSubviews() {
@@ -1804,12 +1831,13 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
     }
 
     private func setupControls() {
-        let cancel = UIButton(type: .system)
-        cancel.setTitle("取消", for: .normal)
-        cancel.titleLabel?.font = .systemFont(ofSize: 17, weight: .semibold)
+        let cancel = cancelButton
+        cancel.setTitle("✕ 关闭", for: .normal)
+        cancel.titleLabel?.font = .systemFont(ofSize: 18, weight: .bold)
         cancel.setTitleColor(.white, for: .normal)
-        cancel.backgroundColor = UIColor.black.withAlphaComponent(0.45)
-        cancel.layer.cornerRadius = 20
+        cancel.backgroundColor = UIColor.systemRed.withAlphaComponent(0.85)
+        cancel.layer.cornerRadius = 24
+        cancel.accessibilityLabel = "关闭扫码"
         cancel.translatesAutoresizingMaskIntoConstraints = false
         cancel.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
         view.addSubview(cancel)
@@ -1844,8 +1872,8 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         NSLayoutConstraint.activate([
             cancel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
             cancel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            cancel.widthAnchor.constraint(equalToConstant: 76),
-            cancel.heightAnchor.constraint(equalToConstant: 40),
+            cancel.widthAnchor.constraint(equalToConstant: 104),
+            cancel.heightAnchor.constraint(equalToConstant: 48),
             torchButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
             torchButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
             torchButton.widthAnchor.constraint(equalToConstant: 96),
@@ -1903,9 +1931,14 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
             if self.session.canAddOutput(output) {
                 self.session.addOutput(output)
                 output.setMetadataObjectsDelegate(self, queue: .main)
+                // AVFoundation 支持的全部码制（与设备可用类型取交集）：
+                // 无计划移位等页面的标签可能是 Code39Mod43 等少见码制，
+                // 漏一种就扫不到、卡在扫码页。扫到任意码立即返回，
+                // 不做码制/VIN 校验过滤。
                 let wanted: [AVMetadataObject.ObjectType] = [
-                    .qr, .ean13, .ean8, .code128, .code39, .code93,
-                    .upce, .pdf417, .aztec, .dataMatrix, .itf14, .interleaved2of5
+                    .qr, .ean13, .ean8, .code128, .code39, .code39Mod43,
+                    .code93, .upce, .pdf417, .aztec, .dataMatrix,
+                    .itf14, .interleaved2of5
                 ]
                 output.metadataObjectTypes = wanted.filter { output.availableMetadataObjectTypes.contains($0) }
             }
@@ -1932,6 +1965,8 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
                 }
                 self.view.layer.insertSublayer(layer, at: 0)
                 self.previewLayer = layer
+                // 关闭/手电筒/提示始终在预览层之上，卡住也能手动退出。
+                for sub in self.view.subviews { self.view.bringSubviewToFront(sub) }
             }
             self.session.startRunning()
         }
@@ -1956,6 +1991,10 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
     }
 
     @objc private func cancelTapped() {
+        delivered = true
+        sessionQueue.async { [session] in
+            if session.isRunning { session.stopRunning() }
+        }
         onCancel?()
     }
 
@@ -2089,10 +2128,9 @@ struct ContentView: View {
                 Section {
                     ForEach(Self.quickShortcuts, id: \.child) { item in
                         Button {
+                            // 立即关面板并开始跳转，不等关闭动画。
                             showingQuick = false
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                                model.quickNavigate(parent: item.parent, child: item.child)
-                            }
+                            model.quickNavigate(parent: item.parent, child: item.child)
                         } label: {
                             HStack {
                                 Label(item.child, systemImage: item.icon)
