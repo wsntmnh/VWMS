@@ -73,40 +73,6 @@ final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
-// MARK: - 启动页面
-
-/// 打开软件登录成功/首页加载后自动直达的页面（账号页可改，持久化）。
-enum StartupPage: String, CaseIterable, Identifiable {
-    case offlineScan
-    case inboundScan
-    case outboundScan
-    case inventoryQuery
-    case home
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .offlineScan: return "下线扫描"
-        case .inboundScan: return "入库扫描"
-        case .outboundScan: return "出库扫描"
-        case .inventoryQuery: return "库存查询"
-        case .home: return "首页"
-        }
-    }
-
-    /// 一级模块 → 二级子项；首页不需要导航。
-    var route: (parent: String, child: String)? {
-        switch self {
-        case .offlineScan: return ("下线管理", "下线扫描")
-        case .inboundScan: return ("入库管理", "入库扫描")
-        case .outboundScan: return ("出库管理", "出库扫描")
-        case .inventoryQuery: return ("库存管理", "库存查询")
-        case .home: return nil
-        }
-    }
-}
-
 // MARK: - 网页模型
 
 final class WebViewModel: NSObject, ObservableObject {
@@ -125,12 +91,6 @@ final class WebViewModel: NSObject, ObservableObject {
         didSet { UserDefaults.standard.set(autoLoginEnabled, forKey: "vwms.autologin.enabled") }
     }
     @Published var pendingSaveCredential: SavedCredential?
-    @Published var startupPage: StartupPage {
-        didSet { UserDefaults.standard.set(startupPage.rawValue, forKey: "vwms.startup.page") }
-    }
-    /// 启动直达只在每次启动首次到达首页时跳一次；之后手动返回首页不再拽回去。
-    private var startupNavigationDone = false
-    private var startupNavigationAttempts = 0
     private var declinedFingerprints: Set<String> = []
     /// 自动登录防循环：上次自动点击登录的时间与在途标记。
     private var lastAutoLoginAttemptAt: Date?
@@ -145,9 +105,6 @@ final class WebViewModel: NSObject, ObservableObject {
                                                   "vwms.autologin.enabled": true])
         autoFillEnabled = UserDefaults.standard.bool(forKey: "vwms.autofill.enabled")
         autoLoginEnabled = UserDefaults.standard.bool(forKey: "vwms.autologin.enabled")
-        startupPage = StartupPage(
-            rawValue: UserDefaults.standard.string(forKey: "vwms.startup.page") ?? ""
-        ) ?? .offlineScan
         savedUsername = CredentialStore.load()?.username
         let config = WKWebViewConfiguration()
         // 默认数据存储：Cookie 持久化，登录一次后保持登录。
@@ -335,10 +292,14 @@ final class WebViewModel: NSObject, ObservableObject {
 
     @Published var isQuickNavigating = false
 
-    /// 快捷直达：按文字精确匹配点击一级模块，轮询等待二级子项出现后点击。
+    /// 快捷直达：按文字匹配点击一级模块，轮询等待二级子项出现后点击。
+    /// 文字匹配宽容（去空白后精确优先、包含次之，取文本最短的可见元素）；
+    /// 点击派发真实触摸/指针事件序列，目标及其向上 3 层祖先逐层尝试，
+    /// 每层点完检查页面是否变化，成功即停（页面可能只认触摸事件，
+    /// 或点击处理绑在卡片祖先上，单纯 el.click() 点文字没反应）。
     /// 已在二级页时直接点子项；找不到时点「首页」或自动返回上一级
-    /// （最多 2 级）再重试；仍找不到提示手动点。只点菜单入口，
-    /// 不点任何提交/确认按钮。
+    /// （最多 2 级）再重试；失败按卡住的步骤提示，方便截图反馈。
+    /// 只点菜单入口，不点任何提交/确认按钮。
     func quickNavigate(parent: String, child: String,
                        completion: ((Bool) -> Void)? = nil) {
         guard !isQuickNavigating else { return }
@@ -357,59 +318,128 @@ final class WebViewModel: NSObject, ObservableObject {
           return out;
         }
         function visible(el){
+          if (!el || !el.getBoundingClientRect) return false;
           var r = el.getBoundingClientRect();
           if (r.width <= 0 || r.height <= 0) return false;
           var s = el.ownerDocument.defaultView.getComputedStyle(el);
-          return s.display !== 'none' && s.visibility !== 'hidden';
+          return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
         }
-        function findExact(text){
+        function norm(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
+        // 宽容文字匹配：去空白后精确优先，包含次之；
+        // 同级取文本最短、面积最小的可见元素（卡片里的文字标签）。
+        function findText(text){
+          var want = norm(text);
           var all = docs(document, []);
-          var best = null, bestArea = 0;
+          var best = null, bestScore = null;
           for (var d = 0; d < all.length; d++) {
-            var els = all[d].querySelectorAll('a, button, div, span, li, p, td');
+            var els = all[d].querySelectorAll('a, button, div, span, li, p, td, section, article, [role="button"]');
             for (var i = 0; i < els.length; i++) {
               var el = els[i];
-              var t = ((el.innerText || el.textContent || '') + '').trim();
-              if (t !== text) continue;
+              var t = norm(el.innerText || el.textContent || '');
+              if (!t) continue;
+              var exact = (t === want);
+              if (!exact && t.indexOf(want) < 0) continue;
+              if (!exact && t.length > want.length + 6) continue;
               if (!visible(el)) continue;
               var r = el.getBoundingClientRect();
-              var area = r.width * r.height;
-              // 取面积最小的精确匹配元素（卡片里的文字），点击会冒泡到卡片。
-              if (!best || area < bestArea) { best = el; bestArea = area; }
+              var score = [(exact ? 0 : 1), t.length, r.width * r.height];
+              if (!bestScore || score[0] < bestScore[0] ||
+                  (score[0] === bestScore[0] && (score[1] < bestScore[1] ||
+                   (score[1] === bestScore[1] && score[2] < bestScore[2])))) {
+                best = el; bestScore = score;
+              }
             }
           }
           return best;
         }
-        function tap(el){
+        function pageMark(){
+          try { return location.href + '|' + norm((document.body && document.body.innerText) || '').slice(0, 300); }
+          catch(e) { return ''; }
+        }
+        function hasVinInput(){
+          var all = docs(document, []);
+          for (var d = 0; d < all.length; d++) {
+            var list = all[d].querySelectorAll('input, textarea');
+            for (var i = 0; i < list.length; i++) {
+              var ph = (list[i].getAttribute('placeholder') || '').toUpperCase();
+              if (ph.indexOf('VIN') >= 0 && visible(list[i])) return true;
+            }
+          }
+          return false;
+        }
+        // 派发一个带坐标的事件；构造器不支持时退回普通 Event 并补属性。
+        function fire(el, type, x, y){
+          var win = el.ownerDocument.defaultView || window;
+          var ev = null;
+          try {
+            if (type.indexOf('pointer') === 0 && win.PointerEvent) {
+              ev = new win.PointerEvent(type, {bubbles: true, cancelable: true, composed: true,
+                clientX: x, clientY: y, screenX: x, screenY: y,
+                pointerId: 1, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1});
+            } else if (type.indexOf('touch') === 0 && win.TouchEvent) {
+              var touch = null;
+              try {
+                touch = new win.Touch({identifier: 1, target: el,
+                  clientX: x, clientY: y, screenX: x, screenY: y, pageX: x, pageY: y});
+              } catch(e) {}
+              var touches = touch ? [touch] : [];
+              ev = new win.TouchEvent(type, {bubbles: true, cancelable: true, composed: true,
+                touches: (type === 'touchend' ? [] : touches),
+                targetTouches: (type === 'touchend' ? [] : touches),
+                changedTouches: touches});
+            } else if (win.MouseEvent) {
+              ev = new win.MouseEvent(type, {bubbles: true, cancelable: true, composed: true,
+                clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons: 1, view: win});
+            }
+          } catch(e) { ev = null; }
+          if (!ev) {
+            ev = el.ownerDocument.createEvent('Event');
+            ev.initEvent(type, true, true);
+            try { ev.clientX = x; ev.clientY = y; } catch(e) {}
+          }
+          try { el.dispatchEvent(ev); } catch(e) {}
+        }
+        function fireTap(el){
           try { el.scrollIntoView({block: 'center'}); } catch(e) {}
-          el.click();
+          var r = el.getBoundingClientRect();
+          var x = r.left + r.width / 2;
+          var y = r.top + r.height / 2;
+          var seq = ['pointerdown', 'mousedown', 'touchstart',
+                     'pointerup', 'mouseup', 'touchend', 'click'];
+          for (var i = 0; i < seq.length; i++) fire(el, seq[i], x, y);
+        }
+        // 目标及向上 3 层祖先逐层真实点击；每层点完轮询 check，
+        // 成功即停，避免多层重复触发。check 返回 true 表示已生效。
+        async function tapChain(el, check){
+          var chain = [];
+          var cur = el;
+          while (cur && chain.length < 4) {
+            if (visible(cur)) chain.push(cur);
+            cur = cur.parentElement;
+          }
+          for (var i = 0; i < chain.length; i++) {
+            fireTap(chain[i]);
+            var waited = 0;
+            while (waited <= 600) {
+              await sleep(150);
+              waited += 150;
+              if (check()) return true;
+            }
+          }
+          return check();
         }
         async function waitFor(text, timeoutMs){
           var waited = 0;
           while (waited <= timeoutMs) {
-            var el = findExact(text);
+            var el = findText(text);
             if (el) return el;
             await sleep(200);
             waited += 200;
           }
           return null;
         }
-        function pageMark(){
-          try { return location.href + '|' + ((document.body && document.body.innerText) || '').slice(0, 200); }
-          catch(e) { return ''; }
-        }
-        async function waitChange(before, timeoutMs){
-          var waited = 0;
-          while (waited <= timeoutMs) {
-            if (pageMark() !== before) return true;
-            if (findExact(child) || findExact(parent) || findExact('首页')) return true;
-            await sleep(200);
-            waited += 200;
-          }
-          return false;
-        }
-        // 返回上一级：先点页面左上返回元素，找不到用 history.back()。
-        function goBack(){
+        // 返回上一级：先真实点击页面左上返回元素，找不到用 history.back()。
+        async function goBack(){
           var sels = ['.van-nav-bar__left', '.van-icon-arrow-left',
                       '[class*="nav-bar__left"]', '[class*="icon-arrow-left"]',
                       '.van-nav-bar .van-icon'];
@@ -420,49 +450,76 @@ final class WebViewModel: NSObject, ObservableObject {
               try { els = all[d].querySelectorAll(sels[s]); } catch(e) {}
               for (var i = 0; i < els.length; i++) {
                 if (!visible(els[i])) continue;
-                var t = els[i];
-                try {
-                  var anc = t.closest('a, button, [role="button"], .van-nav-bar__left');
-                  if (anc && visible(anc)) t = anc;
-                } catch(e) {}
-                t.click();
-                return true;
+                var before = pageMark();
+                var ok = await tapChain(els[i], function(){ return pageMark() !== before; });
+                if (ok) return true;
+                // 点了没反应也算尝试过，交给外层决定是否再返回。
+                return false;
               }
             }
           }
-          try { history.back(); return true; } catch(e) { return false; }
+          try {
+            var beforeH = pageMark();
+            history.back();
+            var waited = 0;
+            while (waited <= 1500) {
+              await sleep(200);
+              waited += 200;
+              if (pageMark() !== beforeH) return true;
+            }
+          } catch(e) {}
+          return false;
         }
-        // 找不到入口时自动返回上一级再重试，最多返回 2 级
-        //（操作页→二级页→首页），总时长约 8 秒。
-        var deadline = Date.now() + 8000;
+        var deadline = Date.now() + 10000;
         var backs = 0;
+        var enteredParent = false;
         while (Date.now() < deadline) {
-          // 已在二级页（子项直接可见）：直接点子项。
-          var childEl = findExact(child);
-          if (childEl) { tap(childEl); return 'ok'; }
-          var parentEl = findExact(parent);
+          // 已在操作页（有 VIN 输入框且子项文字是标题）：直接算到达。
+          if (hasVinInput() && findText(child) && !findText(parent)) return 'ok';
+          // 已在二级页（子项直接可见）：真实点击子项，页面变化算成功。
+          var childEl = findText(child);
+          // 二级页标题就是一级模块名，所以子项可见时优先点子项。
+          if (childEl) {
+            var beforeChild = pageMark();
+            var childOk = await tapChain(childEl, function(){
+              return pageMark() !== beforeChild || hasVinInput();
+            });
+            return childOk ? 'ok' : 'child-no-reaction';
+          }
+          var parentEl = findText(parent);
           if (!parentEl) {
             // 首页底部有「首页」页签时先点它再找一级模块。
-            var homeEl = findExact('首页');
+            var homeEl = findText('首页');
             if (homeEl) {
               var beforeHome = pageMark();
-              tap(homeEl);
-              await waitChange(beforeHome, 2000);
+              await tapChain(homeEl, function(){
+                return pageMark() !== beforeHome || !!findText(parent);
+              });
               parentEl = await waitFor(parent, 2000);
             }
           }
           if (parentEl) {
-            tap(parentEl);
-            var target = await waitFor(child, 3000);
-            if (target) { tap(target); return 'ok'; }
+            var beforeParent = pageMark();
+            var parentOk = await tapChain(parentEl, function(){
+              return !!findText(child) || pageMark() !== beforeParent;
+            });
+            if (!parentOk) return 'parent-no-reaction';
+            enteredParent = true;
+            var target = await waitFor(child, 2500);
+            if (!target) return 'child-notfound';
+            var beforeTarget = pageMark();
+            var targetOk = await tapChain(target, function(){
+              return pageMark() !== beforeTarget || hasVinInput();
+            });
+            return targetOk ? 'ok' : 'child-no-reaction';
           }
           if (backs >= 2) break;
-          var before = pageMark();
-          if (!goBack()) break;
           backs++;
-          await waitChange(before, 2000);
+          var wentBack = await goBack();
+          if (!wentBack && backs >= 2) break;
+          await sleep(400);
         }
-        return 'notfound';
+        return enteredParent ? 'child-notfound' : 'parent-notfound';
         """
         webView.callAsyncJavaScript(body,
                                     arguments: ["parent": parent, "child": child],
@@ -471,87 +528,30 @@ final class WebViewModel: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isQuickNavigating = false
-                switch result {
-                case .success(let value):
-                    if (value as? String) == "ok" {
-                        self.showToast("已打开\(child)")
-                        completion?(true)
-                    } else {
-                        self.showToast("没找到\(child)入口，请手动点")
-                        completion?(false)
-                    }
-                case .failure:
+                var code = "notfound"
+                if case .success(let value) = result, let text = value as? String {
+                    code = text
+                }
+                switch code {
+                case "ok":
+                    self.showToast("已打开\(child)")
+                    completion?(true)
+                case "parent-no-reaction":
+                    self.showToast("点\(parent)没反应，请截图反馈")
+                    completion?(false)
+                case "child-notfound":
+                    self.showToast("进了\(parent)，没找到\(child)，请截图反馈")
+                    completion?(false)
+                case "child-no-reaction":
+                    self.showToast("点\(child)没反应，请截图反馈")
+                    completion?(false)
+                case "parent-notfound":
+                    self.showToast("没找到\(parent)入口，请手动点")
+                    completion?(false)
+                default:
                     self.showToast("没找到\(child)入口，请手动点")
                     completion?(false)
                 }
-            }
-        }
-    }
-
-    // MARK: 启动直达
-
-    /// 首页已加载（登录成功或 Cookie 保持登录）：自动跳到启动页面。
-    /// 只跳一次：成功或重试 3 次仍失败后标记完成，之后手动返回
-    /// 首页不会再被拽回去；启动页面选「首页」则不跳。
-    func handleHomeReady() {
-        guard !startupNavigationDone, !isQuickNavigating else { return }
-        guard let route = startupPage.route else {
-            startupNavigationDone = true
-            return
-        }
-        guard startupNavigationAttempts < 3 else {
-            startupNavigationDone = true
-            return
-        }
-        startupNavigationAttempts += 1
-        // 等首页菜单渲染稳定再点，避免点到未就绪的元素。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            guard let self, !self.startupNavigationDone, !self.isQuickNavigating else { return }
-            self.quickNavigate(parent: route.parent, child: route.child) { [weak self] ok in
-                guard let self else { return }
-                if ok || self.startupNavigationAttempts >= 3 {
-                    self.startupNavigationDone = true
-                } else {
-                    // 失败时确认还停在首页才重试，用户已手动进其它页就不拽。
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                        self?.checkStartupHome()
-                    }
-                }
-            }
-        }
-    }
-
-    /// 兜底检测：页面上同时出现至少 3 个一级模块且没有密码框，
-    /// 判定已到首页（二级页只有标题一个模块名，不会误判）。
-    func checkStartupHome() {
-        guard !startupNavigationDone else { return }
-        let js = """
-        (function(){
-          var modules = ['下线管理','入库管理','备车管理','出库管理',
-                         '库存管理','库内管理','选装车管理'];
-          var found = {};
-          var els = document.querySelectorAll('a, button, div, span, li, p, td');
-          for (var i = 0; i < els.length; i++) {
-            var el = els[i];
-            var t = ((el.innerText || el.textContent || '') + '').trim();
-            if (modules.indexOf(t) < 0 || found[t]) continue;
-            var r = el.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0) continue;
-            var s = getComputedStyle(el);
-            if (s.display === 'none' || s.visibility === 'hidden') continue;
-            found[t] = true;
-          }
-          var inputs = document.querySelectorAll('input[type=password]');
-          for (var j = 0; j < inputs.length; j++) {
-            var pr = inputs[j].getBoundingClientRect();
-            if (pr.width > 0 && pr.height > 0) return false;
-          }
-          return Object.keys(found).length >= 3;
-        })()
-        """
-        webView.evaluateJavaScript(js) { [weak self] result, _ in
-            if (result as? Bool) == true {
-                self?.handleHomeReady()
             }
         }
     }
@@ -599,20 +599,6 @@ final class WebViewModel: NSObject, ObservableObject {
           try { window.webkit.messageHandlers.vwmsCred.postMessage({type:'loginReady'}); } catch(e) {}
         }
       }
-      // 首页判定：至少 3 个一级模块可见且无密码框（登录成功进首页时通知原生直达启动页）。
-      function homeReady(){
-        if (fields()) return false;
-        var modules = ['下线管理','入库管理','备车管理','出库管理',
-                       '库存管理','库内管理','选装车管理'];
-        var found = {};
-        var els = document.querySelectorAll('a, button, div, span, li, p, td');
-        for (var i = 0; i < els.length; i++) {
-          var t = ((els[i].innerText || els[i].textContent || '') + '').trim();
-          if (modules.indexOf(t) < 0 || found[t]) continue;
-          if (visible(els[i])) found[t] = true;
-        }
-        return Object.keys(found).length >= 3;
-      }
       document.addEventListener('submit', function(){ send(); }, true);
       document.addEventListener('click', function(e){
         var el = e.target && e.target.closest ? e.target.closest('button, input[type=submit], a, [role=button]') : null;
@@ -624,14 +610,9 @@ final class WebViewModel: NSObject, ObservableObject {
         if (e.key === 'Enter' && e.target && (e.target.type || '').toLowerCase() === 'password') send();
       }, true);
       var lastReady = 0;
-      var lastHomeReady = 0;
       function checkReady(){
         var now = Date.now();
         if (now - lastReady >= 1500 && fields()) { lastReady = now; ready(); }
-        if (now - lastHomeReady >= 1500 && homeReady()) {
-          lastHomeReady = now;
-          try { window.webkit.messageHandlers.vwmsCred.postMessage({type:'homeReady'}); } catch(e) {}
-        }
       }
       try {
         new MutationObserver(checkReady).observe(document.documentElement, {childList:true, subtree:true});
@@ -848,13 +829,6 @@ extension WebViewModel: WKNavigationDelegate, WKUIDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             self?.autoFillCredential()
         }
-        // 已保持登录时首页直接加载：兜底检测后直达启动页面（只跳一次）。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            self?.checkStartupHome()
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
-            self?.checkStartupHome()
-        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -1012,8 +986,6 @@ extension WebViewModel: WKScriptMessageHandler {
             guard let self else { return }
             if type == "loginReady" {
                 self.autoFillCredential()
-            } else if type == "homeReady" {
-                if message.frameInfo.isMainFrame { self.handleHomeReady() }
             } else if type == "credential",
                       let username = body["username"] as? String,
                       let password = body["password"] as? String,
@@ -1391,15 +1363,6 @@ struct ContentView: View {
                         Text("还没有保存账号。手动登录一次，点登录时会提示保存。")
                             .foregroundStyle(.secondary)
                     }
-                }
-                Section {
-                    Picker("启动页面", selection: $model.startupPage) {
-                        ForEach(StartupPage.allCases) { page in
-                            Text(page.label).tag(page)
-                        }
-                    }
-                } footer: {
-                    Text("打开软件登录后自动进入所选页面，只跳一次，手动返回首页不会再被拽回去。改完下次打开软件生效。")
                 }
                 Section {
                     Toggle("自动填充账号密码", isOn: $model.autoFillEnabled)
