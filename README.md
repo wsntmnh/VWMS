@@ -5,7 +5,7 @@
 账号密码经确认后加密保存在本机钥匙串，登录页自动填入。
 
 原生扫码（AVCaptureMetadataOutput 硬件解码）替代网页慢扫描：
-扫到车架号后优先填入 placeholder 含 VIN 的输入框，触发
+扫到车架号后只取后 6 位，优先填入 placeholder 含 VIN 的输入框，触发
 input/change、Enter、blur 促使页面自动查询，同时复制到剪贴板；
 不自动提交，确认提交由用户自己操作。
 
