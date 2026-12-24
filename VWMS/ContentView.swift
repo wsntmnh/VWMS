@@ -96,7 +96,7 @@ final class WebViewModel: NSObject, ObservableObject {
     @Published var rememberedRoutes: [String: String] =
         UserDefaults.standard.dictionary(forKey: "vwms.quick.routes") as? [String: String] ?? [:]
     static let quickRouteTargets: Set<String> = [
-        "入库扫描", "入库检查", "出库PDI检查",
+        "入库扫描", "入库检查",
         "下线驳运", "入库驳运", "无计划移位（驳运）"
     ]
     /// 子项别名：页面写法可能与快捷名不一致时兼容匹配（规范名 → 页面可能写法）。
@@ -767,7 +767,7 @@ final class WebViewModel: NSObject, ObservableObject {
     (function(){
       if (window.__vwmsRouteInstalled) return;
       window.__vwmsRouteInstalled = true;
-      var targets = ['入库扫描','入库检查','出库PDI检查',
+      var targets = ['入库扫描','入库检查',
                      '下线驳运','入库驳运','无计划移位（驳运）'];
       // 页面写法别名 → 规范名（无计划移位三种写法都记到同一快捷项）。
       var aliases = {'无计划移位(驳运)': '无计划移位（驳运）',
@@ -1560,7 +1560,6 @@ struct ContentView: View {
     private static let quickShortcuts: [(parent: String, child: String, icon: String)] = [
         ("入库管理", "入库扫描", "tray.and.arrow.down.fill"),
         ("入库管理", "入库检查", "checkmark.shield.fill"),
-        ("出库管理", "出库PDI检查", "checklist"),
         ("下线管理", "下线驳运", "arrow.2.squarepath"),
         ("入库管理", "入库驳运", "arrow.right.to.line.compact"),
         ("库内管理", "无计划移位（驳运）", "arrow.3.trianglepath")
