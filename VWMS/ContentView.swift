@@ -84,6 +84,40 @@ final class WebViewModel: NSObject, ObservableObject {
     @Published var toast: String?
     @Published var pendingExternalURL: URL?
     @Published var savedUsername: String?
+    /// 扫码记录（只存本机 UserDefaults，不上传）：完整车架号、
+    /// 后 6 位、时间、当时页面/功能、识别方式。最多保留 1000 条。
+    struct ScanRecord: Codable, Identifiable {
+        var id: UUID
+        var vin: String
+        var last6: String
+        var date: Date
+        var page: String
+        var method: String
+    }
+    @Published var scanRecords: [ScanRecord] = {
+        guard let data = UserDefaults.standard.data(forKey: "vwms.scan.records"),
+              let records = try? JSONDecoder().decode([ScanRecord].self, from: data)
+        else { return [] }
+        return records
+    }()
+    func saveScanRecords() {
+        if scanRecords.count > 1000 { scanRecords = Array(scanRecords.prefix(1000)) }
+        if let data = try? JSONEncoder().encode(scanRecords) {
+            UserDefaults.standard.set(data, forKey: "vwms.scan.records")
+        }
+    }
+    func clearScanRecords() {
+        scanRecords = []
+        UserDefaults.standard.removeObject(forKey: "vwms.scan.records")
+        showToast("扫码记录已清空")
+    }
+    var scanRecordsExportText: String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return scanRecords.map {
+            "\(fmt.string(from: $0.date))\t\($0.vin)\t后6位:\($0.last6)\t\($0.page)\t\($0.method)"
+        }.joined(separator: "\n")
+    }
     @Published var autoFillEnabled: Bool {
         didSet { UserDefaults.standard.set(autoFillEnabled, forKey: "vwms.autofill.enabled") }
     }
@@ -291,6 +325,44 @@ final class WebViewModel: NSObject, ObservableObject {
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
+    /// 保存一条扫码记录到本机：先取当前页面标题（功能名），
+    /// 取不到记「未知页面」。与填入并行，不拖慢填入。
+    private func recordScan(vin: String, last6: String, method: String) {
+        let js = """
+        (function(){
+          var known = ['入库扫描','入库检查','下线扫描','下线驳运','入库驳运',
+                       '无计划移位（驳运）','无计划移位(驳运)','出库扫描','库存查询'];
+          function norm(t){ return ((t || '') + '').replace(/[\\s\\u00a0\\u3000]+/g, ''); }
+          var dt = norm(document.title || '');
+          if (known.indexOf(dt) >= 0) return dt;
+          var topLimit = (window.innerHeight || 0) * 0.18;
+          var els = document.querySelectorAll('div, span, p, h1, h2, h3, header, nav');
+          for (var i = 0; i < els.length; i++) {
+            var t = norm(els[i].innerText || els[i].textContent || '');
+            if (known.indexOf(t) < 0) continue;
+            var r = els[i].getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && r.top >= 0 && r.top <= topLimit) return t;
+          }
+          var text = (document.body && document.body.innerText) || '';
+          var names = ['入库管理','下线管理','出库管理','库存管理','库内管理','备车管理'];
+          var n = 0;
+          for (var j = 0; j < names.length; j++) if (text.indexOf(names[j]) >= 0) n++;
+          if (n >= 3) return '主界面';
+          return '';
+        })()
+        """
+        webView.evaluateJavaScript(js) { [weak self] result, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let page = (result as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "未知页面"
+                self.scanRecords.insert(
+                    ScanRecord(id: UUID(), vin: vin, last6: last6,
+                               date: Date(), page: page, method: method), at: 0)
+                self.saveScanRecords()
+            }
+        }
+    }
+
     /// 把扫码结果填入网页输入框：优先 placeholder 含 VIN 的输入框
     /// （操作页形态：VIN 标签 +「请输入VIN」输入框 + 扫码图标），
     /// 其次扫码前聚焦的、当前聚焦的，再找第一个可见文本输入框。
@@ -299,9 +371,10 @@ final class WebViewModel: NSObject, ObservableObject {
     /// （Ws 要求扫完自动点确认）；只点「确认」，不点提交/保存/入库等。
     /// 系统里只要车架号后 6 位：扫码结果取最后 6 位填入，
     /// 剪贴板和提示也都是这后 6 位；结果不足 6 位则原样填入。
-    func fillScannedValue(_ rawValue: String) {
+    func fillScannedValue(_ rawValue: String, method: String = "条码") {
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let value = trimmed.count > 6 ? String(trimmed.suffix(6)) : trimmed
+        recordScan(vin: trimmed, last6: value, method: method)
         UIPasteboard.general.string = value
         offlineScanToken += 1
         let scanToken = offlineScanToken
@@ -2137,7 +2210,7 @@ struct WebViewContainer: UIViewRepresentable {
 
 final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate,
     AVCaptureVideoDataOutputSampleBufferDelegate {
-    var onScan: ((String) -> Void)?
+    var onScan: ((String, String) -> Void)?
     var onCancel: (() -> Void)?
 
     private let session = AVCaptureSession()
@@ -2371,7 +2444,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
                 barcodeWaitTask?.cancel()
                 barcodeWaitTask = nil
                 pendingBarcode = nil
-                deliver(value)
+                deliver(value, method: "二维码")
                 return
             }
             if barcode == nil { barcode = value }
@@ -2386,12 +2459,12 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
             if Task.isCancelled { return }
             guard let self, let pending = self.pendingBarcode else { return }
             self.pendingBarcode = nil
-            self.deliver(pending)
+            self.deliver(pending, method: "条码")
         }
     }
 
     /// 条码/OCR 谁先认出谁返回，只返回一次。
-    private func deliver(_ value: String) {
+    private func deliver(_ value: String, method: String) {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.delivered else { return }
             self.delivered = true
@@ -2399,7 +2472,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
             self.sessionQueue.async { [session = self.session] in
                 if session.isRunning { session.stopRunning() }
             }
-            self.onScan?(value)
+            self.onScan?(value, method)
         }
     }
 
@@ -2439,7 +2512,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         // 填后 6 位前再核对一次校验位。
         if valid == lastOCRCandidate, Self.vinCheckDigitValid(valid), valid.count == 17 {
             // 已有暂存条形码时不抢先，条形码优先于 OCR。
-            if pendingBarcode == nil { deliver(valid) }
+            if pendingBarcode == nil { deliver(valid, method: "OCR") }
             return
         }
         lastOCRCandidate = valid
@@ -2557,7 +2630,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
 }
 
 struct ScannerView: UIViewControllerRepresentable {
-    var onScan: (String) -> Void
+    var onScan: (String, String) -> Void
     var onCancel: () -> Void
 
     func makeUIViewController(context: Context) -> ScannerViewController {
@@ -2577,6 +2650,8 @@ struct ContentView: View {
     @State private var showingScanner = false
     @State private var showingAccount = false
     @State private var showingQuick = false
+    @State private var showingRecords = false
+    @State private var confirmingClearRecords = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -2610,11 +2685,11 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.2), value: model.toast)
         .fullScreenCover(isPresented: $showingScanner) {
             ScannerView(
-                onScan: { value in
+                onScan: { value, method in
                     showingScanner = false
                     model.scanCompleted()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        model.fillScannedValue(value)
+                        model.fillScannedValue(value, method: method)
                     }
                 },
                 onCancel: {
@@ -2632,6 +2707,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showingQuick) {
             quickSheet
+        }
+        .sheet(isPresented: $showingRecords) {
+            recordsSheet
         }
         .alert("打开外部链接？",
                isPresented: Binding(
@@ -2697,6 +2775,66 @@ struct ContentView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { showingQuick = false }
                 }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private var recordsSheet: some View {
+        NavigationStack {
+            List {
+                if model.scanRecords.isEmpty {
+                    Text("还没有扫码记录。扫码成功后自动保存在本机。")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(model.scanRecords) { record in
+                    Button {
+                        UIPasteboard.general.string = record.vin
+                        model.showToast("已复制 \(record.vin)")
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(record.vin)
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text("后6位 \(record.last6) · \(record.page) · \(record.method)")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            Text(record.date.formatted(date: .abbreviated, time: .standard))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .onDelete { offsets in
+                    model.scanRecords.remove(atOffsets: offsets)
+                    model.saveScanRecords()
+                }
+            }
+            .navigationTitle("扫码记录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if !model.scanRecords.isEmpty {
+                        ShareLink(item: model.scanRecordsExportText) {
+                            Label("导出", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack {
+                        if !model.scanRecords.isEmpty {
+                            Button("清空", role: .destructive) {
+                                confirmingClearRecords = true
+                            }
+                        }
+                        Button("完成") { showingRecords = false }
+                    }
+                }
+            }
+            .confirmationDialog("清空全部扫码记录？", isPresented: $confirmingClearRecords,
+                                titleVisibility: .visible) {
+                Button("清空", role: .destructive) { model.clearScanRecords() }
+                Button("取消", role: .cancel) {}
             }
         }
         .presentationDetents([.medium, .large])
@@ -2778,6 +2916,15 @@ struct ContentView: View {
                     .frame(height: 36)
             }
             .disabled(model.isQuickNavigating)
+
+            Button {
+                showingRecords = true
+            } label: {
+                Label("记录", systemImage: "list.bullet.rectangle")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .frame(height: 36)
+            }
 
             Button {
                 showingAccount = true
