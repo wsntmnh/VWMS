@@ -1864,6 +1864,12 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
     private let ocrQueue = DispatchQueue(label: "vwms.scanner.ocr")
     private var lastOCRAt = Date.distantPast
     private var lastOCRCandidate: String?
+    /// 识别优先级：二维码 > 条形码 > OCR 文字（Ws 原话）。
+    /// 条形码先到时暂存并等约 0.8 秒窗口，窗口内二维码出现
+    /// 以二维码为准，超时才接受条形码，避免卡住。
+    private var pendingBarcode: String?
+    private var barcodeWaitTask: Task<Void, Never>?
+    private var scannerOpenedAt = Date.distantPast
     private let focusBox = UIView()
     private let cancelButton = UIButton(type: .system)
     private let torchButton = UIButton(type: .system)
@@ -1884,6 +1890,10 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         delivered = false
         lastOCRCandidate = nil
         lastOCRAt = .distantPast
+        pendingBarcode = nil
+        barcodeWaitTask?.cancel()
+        barcodeWaitTask = nil
+        scannerOpenedAt = Date()
         sessionQueue.async { [session] in
             if !session.inputs.isEmpty && !session.isRunning {
                 session.startRunning()
@@ -2062,12 +2072,32 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
     func metadataOutput(_ output: AVCaptureMetadataOutput,
                         didOutput metadataObjects: [AVMetadataObject],
                         from connection: AVCaptureConnection) {
+        var barcode: String?
         for object in metadataObjects {
             guard let readable = object as? AVMetadataMachineReadableCodeObject,
                   let value = readable.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !value.isEmpty else { continue }
-            deliver(value)
-            return
+            // 同帧多码先取二维码，立即返回。
+            if readable.type == .qr {
+                barcodeWaitTask?.cancel()
+                barcodeWaitTask = nil
+                pendingBarcode = nil
+                deliver(value)
+                return
+            }
+            if barcode == nil { barcode = value }
+        }
+        // 只有条形码：暂存并等约 0.8 秒看二维码能否识别，
+        // 超时才接受条形码结果。
+        guard let barcode, pendingBarcode == nil, !delivered else { return }
+        pendingBarcode = barcode
+        barcodeWaitTask?.cancel()
+        barcodeWaitTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            if Task.isCancelled { return }
+            guard let self, let pending = self.pendingBarcode else { return }
+            self.pendingBarcode = nil
+            self.deliver(pending)
         }
     }
 
@@ -2090,7 +2120,9 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
                        didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         let now = Date()
-        guard now.timeIntervalSince(lastOCRAt) >= 0.5,
+        // OCR 最后兜底：开扫后先给二维码/条形码约 0.8 秒优先窗口。
+        guard now.timeIntervalSince(scannerOpenedAt) >= 0.8,
+              now.timeIntervalSince(lastOCRAt) >= 0.5,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastOCRAt = now
         let request = VNRecognizeTextRequest()
@@ -2117,7 +2149,8 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         // 连续两帧识别一致才接受：单帧即使校验通过也不填入，
         // 填后 6 位前再核对一次校验位。
         if valid == lastOCRCandidate, Self.vinCheckDigitValid(valid), valid.count == 17 {
-            deliver(valid)
+            // 已有暂存条形码时不抢先，条形码优先于 OCR。
+            if pendingBarcode == nil { deliver(valid) }
             return
         }
         lastOCRCandidate = valid
@@ -2210,6 +2243,9 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
 
     @objc private func cancelTapped() {
         delivered = true
+        pendingBarcode = nil
+        barcodeWaitTask?.cancel()
+        barcodeWaitTask = nil
         sessionQueue.async { [session] in
             if session.isRunning { session.stopRunning() }
         }
