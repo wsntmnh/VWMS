@@ -3,7 +3,6 @@ import WebKit
 import AVFoundation
 import UIKit
 import Security
-import CryptoKit
 
 
 // MARK: - 账号密码本机存储（Keychain）
@@ -119,7 +118,6 @@ final class WebViewModel: NSObject, ObservableObject {
     private var offlineScanToken = 0
     private var offlineFillSucceededToken: Int?
     private var offlineTransferWatchTask: Task<Void, Never>?
-    @Published var pendingSaveCredential: SavedCredential?
     /// 快捷目标页路由记忆：子项名 → URL。手动进过一次目标页后记住，
     /// 之后快捷优先直接跳路由，不再依赖模拟点击一级模块（首页点击无效的兜底）。
     @Published var rememberedRoutes: [String: String] =
@@ -132,10 +130,18 @@ final class WebViewModel: NSObject, ObservableObject {
     static let quickChildAliases: [String: [String]] = [
         "无计划移位（驳运）": ["无计划移位（驳运）", "无计划移位(驳运)", "无计划移位"]
     ]
-    private var declinedFingerprints: Set<String> = []
-    /// 自动登录防循环：上次自动点击登录的时间与在途标记。
+    /// 手动登录时捕获、等确认登录成功后再存 Keychain 的账号密码。
+    /// 不弹保存确认（弹窗容易在页面跳转时被错过，导致每次重开都要手输）；
+    /// 也不在点登录瞬间就存，避免把输错的密码存下来覆盖正确的。
+    private var pendingCapturedCredential: SavedCredential?
+    private var credentialSaveWatchTask: Task<Void, Never>?
+    /// 自动登录防循环：上次自动点击登录的时间、在途标记与本次启动点击次数。
+    /// 检测可以多次重试（SPA 渲染延迟），但真正点击登录最多 3 次，
+    /// 避免保存的密码已失效时反复提交触发账号锁定。
     private var lastAutoLoginAttemptAt: Date?
     private var autoLoginAttemptInFlight = false
+    private var autoLoginClickCount = 0
+    private var autoFillRetryTask: Task<Void, Never>?
     private var lastCaptchaToastAt: Date?
 
     let webView: WKWebView
@@ -153,8 +159,10 @@ final class WebViewModel: NSObject, ObservableObject {
             UserDefaults.standard.bool(forKey: "vwms.offlineScanToTransfer.enabled")
         savedUsername = CredentialStore.load()?.username
         let config = WKWebViewConfiguration()
-        // 默认数据存储：Cookie 持久化，登录一次后保持登录。
-        config.websiteDataStore = .default()
+        // 持久化数据存储（切勿改 nonPersistent）：Cookie / localStorage
+        // 跨 App 退出保留，站点 session 还在时打开直接进首页；
+        // App 退后台/终止前不清理任何网站数据。
+        config.websiteDataStore = WKWebsiteDataStore.default()
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
@@ -179,6 +187,15 @@ final class WebViewModel: NSObject, ObservableObject {
         webView.allowsBackForwardNavigationGestures = true
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         loadHome()
+        // 从后台回来时 session 可能已过期落回登录页，重新检测自动登录。
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification, object: nil)
+    }
+
+    @objc private func appDidBecomeActive() {
+        scheduleAutoFillRetries()
+        checkPendingCredentialSave()
     }
 
     func loadHome() {
@@ -1302,61 +1319,125 @@ final class WebViewModel: NSObject, ObservableObject {
         UserDefaults.standard.set(rememberedRoutes, forKey: "vwms.quick.routes")
     }
 
-    private func fingerprint(_ c: SavedCredential) -> String {
-        let digest = SHA256.hash(data: Data((c.username + "\u{1}" + c.password).utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
-    }
-
+    /// 手动点登录时捕获账号密码：不弹确认，等检测到登录成功
+    /// （密码框消失且已进入站内页面）后直接存 Keychain 并提示。
     func handleCapturedCredential(_ credential: SavedCredential) {
-        if let existing = CredentialStore.load() {
-            if existing.username == credential.username && existing.password == credential.password {
-                savedUsername = existing.username
-                return
-            }
-            // 已保存过：密码变更直接更新，不再弹窗打扰。
-            if CredentialStore.save(credential) {
-                savedUsername = credential.username
-                showToast("已更新保存的账号密码")
-            }
+        if let existing = CredentialStore.load(),
+           existing.username == credential.username,
+           existing.password == credential.password {
+            savedUsername = existing.username
+            pendingCapturedCredential = nil
             return
         }
-        if declinedFingerprints.contains(fingerprint(credential)) { return }
-        pendingSaveCredential = credential
+        pendingCapturedCredential = credential
+        startCredentialSaveWatch()
     }
 
-    func confirmSaveCredential() {
-        guard let credential = pendingSaveCredential else { return }
-        pendingSaveCredential = nil
+    private func startCredentialSaveWatch() {
+        credentialSaveWatchTask?.cancel()
+        credentialSaveWatchTask = Task { [weak self] in
+            // 登录跳转/SPA 渲染需要时间：约 20 秒内反复检测是否已离开登录页。
+            for _ in 0..<28 {
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                if Task.isCancelled { return }
+                guard let self else { return }
+                if await self.checkPendingCredentialSaveOnce() { return }
+            }
+        }
+    }
+
+    /// 页面加载完成/回到前台时也补检一次待保存账号。
+    func checkPendingCredentialSave() {
+        guard pendingCapturedCredential != nil else { return }
+        Task { [weak self] in
+            _ = await self?.checkPendingCredentialSaveOnce()
+        }
+    }
+
+    /// 返回 true 表示待保存账号已处理完（已保存或已无需保存）。
+    @discardableResult
+    private func checkPendingCredentialSaveOnce() async -> Bool {
+        guard let credential = pendingCapturedCredential else { return true }
+        let js = """
+        (function(){
+          function visible(el){
+            if (!el || el.disabled) return false;
+            var r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            var s = getComputedStyle(el);
+            return s.display !== 'none' && s.visibility !== 'hidden';
+          }
+          var inputs = document.querySelectorAll('input');
+          for (var i = 0; i < inputs.length; i++) {
+            if ((inputs[i].type || '').toLowerCase() === 'password' && visible(inputs[i])) {
+              return 'login';
+            }
+          }
+          var text = (document.body && document.body.innerText) || '';
+          var markers = ['入库管理','下线管理','出库管理','库存管理','库内管理','备车管理'];
+          for (var j = 0; j < markers.length; j++) {
+            if (text.indexOf(markers[j]) >= 0) return 'inside';
+          }
+          return location.href.toLowerCase().indexOf('login') >= 0 ? 'login' : 'inside';
+        })()
+        """
+        let result = await withCheckedContinuation { continuation in
+            webView.evaluateJavaScript(js) { value, _ in
+                continuation.resume(returning: value as? String)
+            }
+        }
+        guard result == "inside", pendingCapturedCredential != nil else { return false }
+        pendingCapturedCredential = nil
+        credentialSaveWatchTask?.cancel()
+        credentialSaveWatchTask = nil
+        let isFirstSave = CredentialStore.load() == nil
         if CredentialStore.save(credential) {
             savedUsername = credential.username
-            showToast("账号密码已保存到本机")
+            autoLoginClickCount = 0
+            showToast(isFirstSave ? "账号已保存，下次自动登录" : "已更新保存的账号密码")
         } else {
-            showToast("保存失败，请重试")
+            showToast("账号保存失败，请在账号页检查")
         }
-    }
-
-    func declineSaveCredential() {
-        if let credential = pendingSaveCredential {
-            declinedFingerprints.insert(fingerprint(credential))
-        }
-        pendingSaveCredential = nil
+        return true
     }
 
     func clearSavedCredential() {
         CredentialStore.delete()
         savedUsername = nil
+        pendingCapturedCredential = nil
+        credentialSaveWatchTask?.cancel()
+        credentialSaveWatchTask = nil
         lastAutoLoginAttemptAt = nil
+        autoLoginClickCount = 0
         showToast("已清除保存的账号密码")
     }
 
+    /// 登录页出现后多次重试检测：页面加载完成、SPA 延迟渲染、
+    /// 从后台回来都走这里，避免只检测一次错过登录框。
+    func scheduleAutoFillRetries() {
+        autoFillRetryTask?.cancel()
+        autoFillRetryTask = Task { [weak self] in
+            for delay in [0.0, 0.8, 1.2, 2.0, 3.0, 4.0] {
+                if delay > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                }
+                if Task.isCancelled { return }
+                guard let self else { return }
+                self.autoFillCredential()
+            }
+        }
+    }
+
     /// 自动填入账号密码；自动登录开时填入后自动点登录按钮。
-    /// 护栏：有未填验证码只填不点并提示；自动点击 30 秒内只一次，
-    /// 失败停留登录页不循环重试；框里是手动输入的其它账号时不覆盖不点。
+    /// 护栏：有未填验证码只填不点并提示；检测可多次重试，但真正
+    /// 点击登录间隔至少 8 秒、本次启动最多 3 次（防密码失效反复
+    /// 提交锁账号）；框里是手动输入的其它账号时不覆盖不点。
     func autoFillCredential() {
         guard autoFillEnabled, let credential = CredentialStore.load() else { return }
         let now = Date()
         let mayAutoLogin = autoLoginEnabled && !autoLoginAttemptInFlight
-            && (lastAutoLoginAttemptAt.map { now.timeIntervalSince($0) >= 30 } ?? true)
+            && autoLoginClickCount < 3
+            && (lastAutoLoginAttemptAt.map { now.timeIntervalSince($0) >= 8 } ?? true)
         if mayAutoLogin { autoLoginAttemptInFlight = true }
         guard let data = try? JSONSerialization.data(
                 withJSONObject: [credential.username, credential.password, mayAutoLogin]),
@@ -1445,7 +1526,7 @@ final class WebViewModel: NSObject, ObservableObject {
             var captcha = captchaField(inputs, user, pw);
             if (captcha && !captcha.value) return 'captcha';
             var nowMs = Date.now();
-            if (window.__vwmsAutoLoginAt && nowMs - window.__vwmsAutoLoginAt < 30000) return 'throttled';
+            if (window.__vwmsAutoLoginAt && nowMs - window.__vwmsAutoLoginAt < 8000) return 'throttled';
             var btn = loginButton(all[d]);
             if (btn) {
               window.__vwmsAutoLoginAt = nowMs;
@@ -1472,6 +1553,7 @@ final class WebViewModel: NSObject, ObservableObject {
             switch result as? String {
             case "clicked", "submitted":
                 self.lastAutoLoginAttemptAt = Date()
+                self.autoLoginClickCount += 1
             case "captcha":
                 let now = Date()
                 if self.lastCaptchaToastAt.map({ now.timeIntervalSince($0) >= 30 }) ?? true {
@@ -1506,10 +1588,8 @@ extension WebViewModel: WKNavigationDelegate, WKUIDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         syncState()
         pushVinTapScanSetting()
-        autoFillCredential()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            self?.autoFillCredential()
-        }
+        scheduleAutoFillRetries()
+        checkPendingCredentialSave()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -1971,16 +2051,6 @@ struct ContentView: View {
         .sheet(isPresented: $showingQuick) {
             quickSheet
         }
-        .alert("保存账号密码到本机？",
-               isPresented: Binding(
-                   get: { model.pendingSaveCredential != nil },
-                   set: { if !$0 { model.declineSaveCredential() } }
-               )) {
-            Button("不保存", role: .cancel) { model.declineSaveCredential() }
-            Button("保存") { model.confirmSaveCredential() }
-        } message: {
-            Text("账号 \(model.pendingSaveCredential?.username ?? "") 的密码将加密保存在本机钥匙串，下次打开软件自动填入并登录，不会上传。")
-        }
         .alert("打开外部链接？",
                isPresented: Binding(
                    get: { model.pendingExternalURL != nil },
@@ -2061,7 +2131,7 @@ struct ContentView: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("还没有保存账号。手动登录一次，点登录时会提示保存。")
+                        Text("还没有保存账号。手动登录成功后会自动保存，下次打开自动登录。")
                             .foregroundStyle(.secondary)
                     }
                 }
